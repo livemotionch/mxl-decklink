@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <map>
+#include <string_view>
 #include <thread>
 
 #include <arpa/inet.h>
@@ -20,6 +21,7 @@
 #include "config/config.hpp"
 #include "config/store.hpp"
 #include "decklink/devicemanager.hpp"
+#include "decklink/diagnose.hpp"
 #include "nmos/routing.hpp"
 #include "mxlbridge/domain.hpp"
 #include "mxlbridge/domainscan.hpp"
@@ -99,9 +101,17 @@ namespace
     }
 }
 
-int main()
+int main(int argc, char** argv)
 {
     auto const env = mxldl::config::systemEnv();
+
+    // §3.10.1: `--diagnose` prints a read-only report of the device nodes,
+    // the DeckLink library and its devices, before (and without) the
+    // configuration, MXL, NMOS and the web server.
+    if (argc > 1 && std::string_view(argv[1]) == "--diagnose")
+    {
+        return mxldl::dl::diag::run(env);
+    }
 
     // §3.10 step 1: configuration validation → EX_CONFIG on any violation.
     // §4.5: the store layers env over the MXL_CONFIG_FILE file layer.

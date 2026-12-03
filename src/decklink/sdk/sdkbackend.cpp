@@ -6,13 +6,18 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <vector>
 
+#include <dlfcn.h>
+#include <link.h>
+
 #include <DeckLinkAPI.h>
 
 #include "decklink/device.hpp"
+#include "decklink/diagnose.hpp"
 #include "util/logging.hpp"
 
 namespace mxldl::dl
@@ -1240,18 +1245,20 @@ namespace mxldl::dl
                 }
                 else
                 {
-                    // Card index over distinct group ids in enumeration order.
-                    std::vector<std::int64_t> groups;
+                    // Card index over distinct group ids in enumeration
+                    // order (diag::cardIndexes, which --diagnose reports).
+                    std::vector<std::int64_t> groupIds;
                     for (auto const& e : devices)
                     {
-                        bool known = false;
-                        for (auto const g : groups)
+                        groupIds.push_back(e.info.deviceGroupId);
+                    }
+                    auto const cardOf = diag::cardIndexes(groupIds);
+                    std::vector<std::int64_t> groups;
+                    for (std::size_t i = 0; i < devices.size(); ++i)
+                    {
+                        if (static_cast<std::size_t>(cardOf[i]) == groups.size())
                         {
-                            known = known || g == e.info.deviceGroupId;
-                        }
-                        if (!known)
-                        {
-                            groups.push_back(e.info.deviceGroupId);
+                            groups.push_back(devices[i].info.deviceGroupId);
                         }
                     }
                     int const idx = selector.index.value_or(0);
@@ -1272,7 +1279,7 @@ namespace mxldl::dl
                         cardDevices.push_back(std::move(e));
                     }
                 }
-                std::sort(cardDevices.begin(), cardDevices.end(), [](EnumeratedDevice const& a, EnumeratedDevice const& b) {
+                std::stable_sort(cardDevices.begin(), cardDevices.end(), [](EnumeratedDevice const& a, EnumeratedDevice const& b) {
                     return a.subDeviceIndexAttr < b.subDeviceIndexAttr;
                 });
 
@@ -1306,5 +1313,111 @@ namespace mxldl::dl
     {
         std::lock_guard const lock{g_apiVersionMutex};
         return g_apiVersion;
+    }
+
+    diag::Library diag::loadSdkLibrary()
+    {
+        Library lib;
+        // The dispatch shim dlopens the same name; open it here first to
+        // learn why it fails and where it was found.
+        void* handle = ::dlopen("libDeckLinkAPI.so", RTLD_NOW | RTLD_GLOBAL);
+        if (handle == nullptr)
+        {
+            char const* err = ::dlerror();
+            lib.error = err != nullptr ? err : "";
+            return lib;
+        }
+        link_map* map = nullptr;
+        if (::dlinfo(handle, RTLD_DI_LINKMAP, &map) == 0 && map != nullptr && map->l_name != nullptr)
+        {
+            // The file itself, not the ld.so cache's spelling (/lib is a link
+            // to /usr/lib on current distributions).
+            std::error_code ec;
+            auto const canonical = std::filesystem::canonical(map->l_name, ec);
+            lib.path = ec ? std::string(map->l_name) : canonical.string();
+        }
+        ComPtr<IDeckLinkAPIInformation> info{::CreateDeckLinkAPIInformationInstance()};
+        if (!info)
+        {
+            lib.error = "the library loads but CreateDeckLinkAPIInformationInstance failed";
+            return lib;
+        }
+        lib.loaded = true;
+        char const* version = nullptr;
+        if (info->GetString(BMDDeckLinkAPIVersion, &version) == S_OK && version != nullptr)
+        {
+            lib.apiVersion = version;
+            ::free(const_cast<char*>(version));
+        }
+        return lib;
+    }
+
+    std::vector<diag::Enumerated> diag::enumerateSdk()
+    {
+        std::vector<Enumerated> out;
+        ComPtr<IDeckLinkIterator> iterator{::CreateDeckLinkIteratorInstance()};
+        if (!iterator)
+        {
+            return out;
+        }
+        ComPtr<IDeckLink> dev;
+        while (iterator->Next(dev.receive()) == S_OK && dev)
+        {
+            // Read only: attributes and status, nothing enabled or set, so
+            // this runs next to an instance that has the card on air.
+            Enumerated e;
+            char const* name = nullptr;
+            if (dev->GetDisplayName(&name) == S_OK && name != nullptr)
+            {
+                e.device.displayName = name;
+                ::free(const_cast<char*>(name));
+            }
+            if (dev->GetModelName(&name) == S_OK && name != nullptr)
+            {
+                e.device.modelName = name;
+                ::free(const_cast<char*>(name));
+            }
+            if (auto attrs = dev.queryInterface<IDeckLinkProfileAttributes>(IID_IDeckLinkProfileAttributes))
+            {
+                int64_t v = 0;
+                if (attrs->GetInt(BMDDeckLinkPersistentID, &v) == S_OK)
+                {
+                    e.device.persistentId = static_cast<std::uint32_t>(v);
+                }
+                if (attrs->GetInt(BMDDeckLinkDeviceGroupID, &v) == S_OK)
+                {
+                    e.device.deviceGroupId = v;
+                    e.groupKey = v;
+                }
+                if (attrs->GetInt(BMDDeckLinkSubDeviceIndex, &v) == S_OK)
+                {
+                    e.subDeviceIndexAttr = v;
+                }
+                if (attrs->GetInt(BMDDeckLinkNumberOfSubDevices, &v) == S_OK)
+                {
+                    e.device.subDevices = v;
+                }
+                if (attrs->GetInt(BMDDeckLinkTopologicalID, &v) == S_OK)
+                {
+                    e.device.topologicalId = v;
+                }
+                // The attributes of the device describe its active profile.
+                if (attrs->GetInt(BMDDeckLinkProfileID, &v) == S_OK)
+                {
+                    e.device.profile = profileName(static_cast<std::uint32_t>(v));
+                }
+            }
+            if (auto status = dev.queryInterface<IDeckLinkStatus>(IID_IDeckLinkStatus))
+            {
+                int64_t v = 0;
+                if (status->GetInt(bmdDeckLinkStatusBusy, &v) == S_OK)
+                {
+                    e.device.captureBusy = (v & bmdDeviceCaptureBusy) != 0;
+                    e.device.playbackBusy = (v & bmdDevicePlaybackBusy) != 0;
+                }
+            }
+            out.push_back(std::move(e));
+        }
+        return out;
     }
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.8-lm.1 (Livemotion fork)
+
+- **New `--diagnose` mode** (SPECIFICATION §3.10.1): `mxl-decklink --diagnose` prints one JSON document of checks and facts to stdout and exits 0, for a host whose driver sees the card while the DeckLink API enumerates nothing (`card_open_failed: no DeckLink devices found`, crash loop). Checks: `device_nodes` (entries in `/dev/blackmagic`, `fail` when it is not mapped), `library` (`libDeckLinkAPI.so`, its version and path, `na` when it is not found), `devices` (`fail` when the library enumerates no device, naming the likely causes: card firmware not matching the driver, library not matching the kernel driver, DesktopVideoHelper not running) and `library_driver_match` (the API version against `/sys/module/blackmagic_io/version`, `na` when that is not readable). Facts: the library and every sub-device with `card_index` (as `MXL_DECKLINK_CARD_INDEX` counts), `sub_device_index` (as `CHx_SUBDEVICE_INDEX` counts), persistent, group and topological id, number of sub-devices, active profile and busy state. It reads no configuration, needs no MXL domain, starts no MXL, NMOS or web server, enables nothing and holds no device, so it can run next to an instance on air; it answers within about 8 s even when the library hangs. The entrypoint passes `--diagnose` to the binary before its own checks.
+- `MXL_DECKLINK_CARD_INDEX` orders a card's sub-devices with a stable sort: sub-devices that report the same `BMDDeckLinkSubDeviceIndex` keep their enumeration order (before, their order was unspecified). The card index itself is counted as before.
+- New unit tests: card and sub-device indexes, the checks and the JSON for no Desktop Video, a library that enumerates nothing, and devices; the mock card.
+
 ## 1.0.8
 
 - **A slow or silent client no longer holds up `/livez`, `/metrics` and the web UI.** The web server handled one connection at a time: a client that sent nothing held every request for up to 3 s (the liveness probe's timeout), and one that read its reply slowly held them with no limit. Now each connection is served on its own thread (up to 32 at once; more get 503), a reply must be taken within 2 s, and the request handler still runs one request at a time, as before. New smoke step with `tests/integration/slow_client.py`.

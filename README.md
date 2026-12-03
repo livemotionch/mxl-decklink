@@ -164,7 +164,7 @@ longer valid comes up with `master_enable` false (log
 
 | Code | When |
 |---|---|
-| 0 | The process is still running. SIGTERM does not use 0. |
+| 0 | The process is still running. SIGTERM does not use 0. `--diagnose` exits 0 once it printed its report. |
 | 2 | The card profile changed outside this process. |
 | 75 | Temporary failure: card retries exhausted, or a TCP port cannot be bound. |
 | 78 | Invalid configuration, including a `domain_def.json` id that does not match `MXL_OUTPUT_DOMAIN_ID`. |
@@ -303,11 +303,31 @@ read-only in the UI).
 
 | Code | Meaning |
 |---|---|
-| 0 | The process is still running. SIGTERM does not use 0. |
+| 0 | The process is still running. SIGTERM does not use 0. `--diagnose` exits 0 once it printed its report. |
 | 2 | The card profile changed outside this process. |
 | 75 | Temporary failure: card retries exhausted, or a TCP port cannot be bound. |
 | 78 | Invalid configuration, including a `domain_def.json` id that does not match `MXL_OUTPUT_DOMAIN_ID`. |
 | 143 | SIGTERM or SIGINT finished (or the shutdown watchdog fired). |
+
+### Diagnose
+
+`mxl-decklink --diagnose` (also as the container's argument: `docker run --rm
+--network none --device /dev/blackmagic --group-add video -v
+/usr/lib/libDeckLinkAPI.so:/usr/lib/libDeckLinkAPI.so:ro -e
+DECKLINK_LIB_MODE=hostmount ghcr.io/livemotionch/mxl-decklink:1.0.8-lm.1 --diagnose`)
+prints one JSON document of checks (`device_nodes`, `library`, `devices`,
+`library_driver_match`) and facts (the library, and every DeckLink
+sub-device with its `card_index` as `MXL_DECKLINK_CARD_INDEX` counts and its
+`sub_device_index` as `CHx_SUBDEVICE_INDEX` counts) and exits 0. It needs no
+configuration and no MXL domain, starts nothing, and only reads attributes
+and status, so it can run next to an instance that is on air. Without
+Desktop Video:
+
+```json
+{"checks":[{"id":"device_nodes","title":"DeckLink device nodes","status":"fail","detail":"/dev/blackmagic is missing in the container: …"},{"id":"library","title":"DeckLink API library","status":"na","detail":"libDeckLinkAPI.so not found (…)"},{"id":"devices","title":"DeckLink devices (SDK)","status":"na","detail":"the DeckLink API library is not loaded"}],"facts":{"library":{"loaded":false},"devices":[]}}
+```
+
+Spec §3.10.1.
 
 ## Testing without hardware
 

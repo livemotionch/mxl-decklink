@@ -130,6 +130,7 @@ add_library(mxl-decklink-core STATIC
     src/mxlbridge/audioreader.cpp
     src/mxlbridge/ancwriter.cpp
     src/decklink/devicemanager.cpp
+    src/decklink/diagnose.cpp
     src/decklink/sdk/sdkbackend.cpp
     src/decklink/mock/mockbackend.cpp
     src/channel/input_channel.cpp
@@ -207,6 +208,7 @@ if(MXL_DECKLINK_BUILD_TESTS)
         tests/unit/test_flowsync.cpp
         tests/unit/test_flow_reopen.cpp
         tests/unit/test_interlace.cpp
+        tests/unit/test_diagnose.cpp
     )
     target_link_libraries(unit-tests PRIVATE mxl-decklink-core)
     add_test(NAME unit-tests COMMAND unit-tests)

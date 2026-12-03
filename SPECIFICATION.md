@@ -207,6 +207,34 @@ Container startup follows a fixed sequence: (1) ENV validation, (2) MXL instance
 
 Shutdown on SIGTERM or SIGINT, within `SHUTDOWN_TIMEOUT_S`: (1) stop each channel (`StopStreams` / `StopScheduledPlayback`, flush callbacks, disable video and audio, release MXL writers and readers), (2) remove this node's NMOS resources so the registry receives DELETEs, (3) stop the web server, (4) `mxlDestroyInstance`, (5) when `MXL_CLEANUP_ON_EXIT=true`, remove only this function's output domain directory, (6) release DeckLink object refs, (7) exit 143. If that grace period is exceeded, the watchdog exits 143 as well.
 
+#### 3.10.1 Diagnose Mode (`--diagnose`)
+
+`mxl-decklink --diagnose` (the image's entrypoint passes it straight to the binary, before its own checks) answers "why does this host not give me a card?" without starting anything. It reads no configuration (no `CHx_*`, no config file), creates no MXL instance, starts no NMOS node and no web server, and needs no MXL domain mount. It only enumerates with `IDeckLinkIterator` and reads attributes (`IDeckLinkProfileAttributes`) and status (`IDeckLinkStatus`): it enables no input or output, sets no configuration or profile and keeps no device, so it may run while another instance has the card on air. It ends within about 8 s even when the library hangs.
+
+It prints one JSON document on one line to stdout (logs stay on stderr) and exits 0 whenever it was written, also when checks fail:
+
+```json
+{"checks":[{"id":"…","title":"…","status":"ok|warn|fail|na","detail":"…"}],
+ "facts":{"library":{"loaded":true,"path":"/usr/lib/libDeckLinkAPI.so","api_version":"16.6a3"},
+          "driver":{"version":"16.6a3","path":"/sys/module/blackmagic_io/version"},
+          "devices":[{"card_index":0,"display_name":"DeckLink Quad 2 (1)","model_name":"DeckLink Quad 2",
+                      "persistent_id":1234,"device_group_id":5678,"sub_device_index":0,"sub_devices":8,
+                      "topological_id":9012,"profile":"one-half-duplex","busy":["playback"]}]}}
+```
+
+Checks (the ids are stable):
+
+| id | title | status |
+|---|---|---|
+| `device_nodes` | DeckLink device nodes | `ok` with the number of entries in `/dev/blackmagic`; `fail` when the directory is missing (not mapped) or empty. |
+| `library` | DeckLink API library | `ok` "libDeckLinkAPI ‹version› (‹path›)"; `na` when `libDeckLinkAPI.so` is not found (the detail says where `dlopen` looked and that the host needs Desktop Video, bind-mounted with `DECKLINK_LIB_MODE=hostmount`). |
+| `devices` | DeckLink devices (SDK) | `ok` "N devices on M cards"; `fail` when the library enumerates no device (without device nodes the detail points to `device_nodes`; otherwise it names the likely causes: card firmware not matching the driver, library version not matching the kernel driver, DesktopVideoHelper not running) or does not finish within 8 s; `na` without the library. |
+| `library_driver_match` | Library matches driver | Only when the library reports its version. `ok` when it matches the kernel module's version (`/sys/module/blackmagic_io/version` or `/sys/module/blackmagic/version`; "16.6" matches "16.6a3"), `warn` when not, `na` when the module version is not readable in the container. |
+
+Facts: `library.loaded` (false and `devices: []` without the library), `path` (the file `dlopen` loaded, links resolved) and `api_version` (`BMDDeckLinkAPIVersion`); `driver` only when the module version is readable. One entry in `devices` per enumerated sub-device, ordered by card, then sub-device. `card_index` is the card as `MXL_DECKLINK_CARD_INDEX` counts it (distinct `BMDDeckLinkDeviceGroupID`s in enumeration order, §3.1; a device without a group id counts as group 0), `sub_device_index` its position within the card as `CHx_SUBDEVICE_INDEX` counts it (ordered by `BMDDeckLinkSubDeviceIndex`). `persistent_id`, `device_group_id` (either is a valid `MXL_DECKLINK_CARD_ID`), `sub_devices` (`BMDDeckLinkNumberOfSubDevices`), `topological_id` and `profile` (the active `BMDDeckLinkProfileID`, named as `MXL_DECKLINK_CARD_PROFILE` names it, plus `two-full-duplex`) are left out when the SDK does not report them; `busy` lists `capture` and/or `playback` when another process uses the sub-device (`bmdDeckLinkStatusBusy`). There is no reliable mapping to the `/dev/blackmagic/ioN` nodes, so no device node is given.
+
+With `MXL_DECKLINK_BACKEND=mock` it lists the mock card (`device_nodes` and `library` are `na`).
+
 ---
 ## 4. Configuration Schema (Environment Variables)
 

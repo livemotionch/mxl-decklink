@@ -4,6 +4,12 @@
 # exits 78/EX_CONFIG on any violation).
 set -u
 
+# --diagnose (SPECIFICATION.md §3.10.1) reports a missing /dev/blackmagic
+# itself, as a check, and needs no MXL domain: no sanity checks before it.
+if [[ "${1:-}" == "--diagnose" ]]; then
+    exec /usr/local/bin/mxl-decklink "$@"
+fi
+
 DOMAIN_PATH="${MXL_OUTPUT_DOMAIN_DIR:-${MXL_DOMAIN_PATH:-/Volumes/mxl/mxl-decklink}}"
 BACKEND="${MXL_DECKLINK_BACKEND:-sdk}"
 
