@@ -139,6 +139,10 @@ namespace mxldl::config
                     "Output channels: 3G-SDI SMPTE level set before the output starts (A: Level A, single link for HD modes; B: Level B; driver: leave the driver's setting).", false},
                 {"READ_OFFSET_GRAINS", SettingKind::Channel, "int", {}, "0",
                     "Output channels: read this many grains behind the newest grain (1-2 for mirrored sources with fabrics lag).", false},
+                {"AV_VIDEO_DELAY_MS", SettingKind::Channel, "number", {}, "0",
+                    "A/V sync: video delay in ms (0-1000). Inputs stamp the video that much later, outputs read it that much later. Rounded up to whole frames, the excess goes to the audio delay. Applied live; GET/PUT /api/v1/av.", false},
+                {"AV_AUDIO_DELAY_MS", SettingKind::Channel, "number", {}, "0",
+                    "A/V sync: audio delay in ms (0-1000). Inputs stamp the audio that much later, outputs read it that much later. Applied live; GET/PUT /api/v1/av.", false},
                 {"LABEL", SettingKind::Channel, "string", {}, "", "Channel label for logs/metrics (defaults to ch<x>).", false},
             };
         }

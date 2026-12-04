@@ -145,6 +145,11 @@ namespace mxldl::config
         /// Output channels: read this many grains behind the newest one
         /// (mirrored sources arrive with 1–2 grains of fabrics lag, §2.4).
         int readOffsetGrains = 0;
+        /// A/V sync (§3.11): start values of the channel's video and audio
+        /// delay in ms (0..1000). Inputs stamp that path later, outputs read
+        /// it later. A change of these alone is applied live (no restart).
+        double avVideoDelayMs = 0.0;
+        double avAudioDelayMs = 0.0;
         /// Output channels: 3G-SDI level set before the output is enabled.
         SdiLevel sdiLevel = SdiLevel::A;
         std::string label; // defaulted to "ch<x>"
@@ -176,6 +181,15 @@ namespace mxldl::config
         [[nodiscard]] int effectiveGrainCount() const;
 
         bool operator==(ChannelConfig const&) const = default;
+
+        /// Equal but for the A/V delays (which apply without a restart).
+        [[nodiscard]] bool sameExceptAvDelay(ChannelConfig const& o) const
+        {
+            auto a = *this;
+            a.avVideoDelayMs = o.avVideoDelayMs;
+            a.avAudioDelayMs = o.avAudioDelayMs;
+            return a == o;
+        }
     };
 
     struct Config

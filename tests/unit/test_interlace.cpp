@@ -7,6 +7,7 @@
 #include <cstring>
 #include <thread>
 #include <filesystem>
+#include <variant>
 #include <vector>
 
 #include <unistd.h>
@@ -15,6 +16,7 @@
 #include <mxl/flow.h>
 #include <mxl/time.h>
 
+#include "channel/avdelay.hpp"
 #include "channel/input_channel.hpp"
 #include "config/videomodes.hpp"
 #include "decklink/device.hpp"
@@ -469,6 +471,105 @@ TEST_CASE("input channel, interlaced capture: two field grains per frame at 2k, 
         CHECK(st.framesTotal.load() >= 5);
         CHECK(st.grainsCommitted.load() == 2 * st.framesTotal.load()); // two field grains per frame
         CHECK(st.framesDropped.load() == 0);
+    }
+    std::error_code ec;
+    fs::remove_all(path, ec);
+}
+
+TEST_CASE("input channel, A/V sync: the video stamped later by whole frames (both fields), changed live")
+{
+    auto const path = fs::temp_directory_path() / ("mxldl-interlace-av-" + std::to_string(::getpid()));
+    fs::remove_all(path);
+    {
+        mxlbridge::Domain domain(path.string());
+        auto const mode = *config::lookupVideoMode("PAL");
+        std::size_t const lineBytes = util::v210RowBytes(mode.width);
+        auto const frame = makeFrame(lineBytes, mode.height);
+        FakeCaptureDevice device(frame);
+
+        config::Config global;
+        config::ChannelConfig ch;
+        ch.index = 0;
+        ch.label = "in";
+        ch.groupHint = "interlace-av";
+        ch.direction = config::Direction::Input;
+        ch.videoModeName = mode.name;
+        ch.videoMode = mode;
+        ch.videoFlowId = *util::parseUuid("7a0c2e11-1c1d-4a55-9a6e-0b1c2d3e4f21");
+        ch.audioEnable = false;
+        ch.avVideoDelayMs = 30.0; // PAL frame 40 ms: one frame, 10 ms excess to the audio
+        ops::Registry metrics;
+        auto av = std::make_shared<channel::AvDelayControl>(channel::AvDelayMs{ch.avVideoDelayMs, ch.avAudioDelayMs});
+        channel::InputChannel in(global, ch, device, domain, metrics, "test", nullptr, av);
+        in.start();
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+
+        auto const v = av->view();
+        CHECK(v.state == "ok");
+        CHECK(v.applied.videoFrames == 1);
+        CHECK(v.applied.videoGrains == 2);
+        CHECK(v.applied.audioSamples == 480);
+        CHECK(v.applied.videoMs == 40.0);
+        CHECK(v.applied.audioMs == 10.0);
+        ops::Labels labels = {
+            {"card_id", "test"},
+            {"channel_index", "0"},
+            {"channel_label", "in"},
+            {"direction", "input"},
+            {"subdevice_index", "0"},
+            {"channel", "in"},
+            {"essence", "video"},
+        };
+        CHECK(metrics.gauge("mxl_decklink_av_delay_ms", "", labels).value() == 40.0);
+
+        // Delivered at its end, frame k is today stamped at k (one behind
+        // the current frame); one frame later it is at the current frame.
+        mxlbridge::VideoReader video(domain, ch.videoFlowId.toString());
+        mxlRational const frameRate{mode.rateNumerator, mode.rateDenominator};
+        // head - current frame, at its largest over a few frames (sampled
+        // right after a delivery it is the stamp of the frame just written).
+        auto const headAhead = [&] {
+            std::int64_t ahead = -100;
+            for (int i = 0; i < 12; ++i)
+            {
+                auto const head = static_cast<std::int64_t>(video.headIndex());
+                auto const now = static_cast<std::int64_t>(::mxlGetCurrentIndex(&frameRate));
+                ahead = std::max(ahead, head - now);
+                std::this_thread::sleep_for(std::chrono::milliseconds(7));
+            }
+            return ahead;
+        };
+        CHECK(headAhead() == 0); // today -1: one frame later
+        {
+            auto const head = video.headIndex();
+            // Both fields of the frame are there, the later stamp included.
+            for (std::uint64_t i = 0; i < 2; ++i)
+            {
+                mxlGrainInfo info{};
+                std::uint8_t* payload = nullptr;
+                REQUIRE(::mxlFlowReaderGetGrain(video.handle(), 2 * head + i, 0, &info, &payload) == MXL_STATUS_OK);
+                CHECK((info.flags & MXL_GRAIN_FLAG_INVALID) == 0);
+            }
+        }
+
+        // The 200 ms history holds 10 field grains: 4 ahead (2 frames, 80 ms)
+        // leave half of what is readable to the readers.
+        auto const cap = av->capacity();
+        REQUIRE(cap.known);
+        CHECK(cap.videoGrainCount == 10);
+        CHECK(std::holds_alternative<channel::AvApplied>(channel::fitAvDelay({80.0, 0.0}, cap)));
+        CHECK(std::holds_alternative<std::string>(channel::fitAvDelay({81.0, 0.0}, cap)));
+
+        // Live back to none: grains already written ahead are not written
+        // again (nothing dropped); after a frame the stamps are today's.
+        auto const before = in.status().framesDropped.load();
+        av->request({0.0, 0.0});
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(av->view().state == "ok");
+        CHECK(av->view().applied.videoFrames == 0);
+        CHECK(headAhead() == -1); // today's stamps
+        CHECK(in.status().framesDropped.load() == before);
+        in.stop();
     }
     std::error_code ec;
     fs::remove_all(path, ec);

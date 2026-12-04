@@ -115,12 +115,13 @@ namespace mxldl::channel
     }
 
     OutputChannel::OutputChannel(config::Config const& globalCfg, config::ChannelConfig const& chCfg, dl::ISubDevice& subDevice,
-        mxlbridge::Domain& domain, ops::Registry& metrics, std::string cardIdLabel)
+        mxlbridge::Domain& domain, ops::Registry& metrics, std::string cardIdLabel, std::shared_ptr<AvDelayControl> av)
         : _globalCfg(globalCfg)
         , _cfg(chCfg)
         , _subDevice(subDevice)
         , _domain(domain)
         , _cardIdLabel(std::move(cardIdLabel))
+        , _av(av ? std::move(av) : std::make_shared<AvDelayControl>(AvDelayMs{chCfg.avVideoDelayMs, chCfg.avAudioDelayMs}))
     {
         _status.setActiveVideoFlowId(_cfg.videoFlowId.toString());
 
@@ -155,6 +156,19 @@ namespace mxldl::channel
         _bufferedAudioGauge = &metrics.gauge("mxl_decklink_buffered_audio_samples", "Audio sample frames buffered in the device", labels);
         _readOffsetGauge = &metrics.gauge("mxl_decklink_read_offset_grains", "Output: grains read behind the newest grain (CHx_READ_OFFSET_GRAINS, capped)", labels);
         _readerLagGauge = &metrics.gauge("mxl_decklink_reader_lag_grains", "Reader lag behind the flow head in grains", labels);
+        {
+            // A/V sync (§3.11): the applied delay, after rounding.
+            auto avLabels = labels;
+            avLabels.emplace_back("channel", _cfg.label);
+            auto videoLabels = avLabels;
+            videoLabels.emplace_back("essence", "video");
+            avLabels.emplace_back("essence", "audio");
+            char const* const help = "A/V sync: applied delay of the path in ms (outputs: read later; video in whole frames, its excess added to audio)";
+            _avVideoGauge = &metrics.gauge("mxl_decklink_av_delay_ms", help, videoLabels);
+            _avAudioGauge = &metrics.gauge("mxl_decklink_av_delay_ms", help, avLabels);
+            _avVideoGauge->set(0);
+            _avAudioGauge->set(0);
+        }
     }
 
     OutputChannel::~OutputChannel()
@@ -537,7 +551,33 @@ namespace mxldl::channel
             auto const currentIndex = ::mxlGetCurrentIndex(&rate);
             std::uint64_t const preroll = static_cast<std::uint64_t>(_cfg.outputPrerollGrains);
             capReadOffset(preroll);
-            std::uint64_t const behind = preroll + static_cast<std::uint64_t>(_readOffset);
+            {
+                // A/V sync (§3.11): what the source flows' history holds
+                // behind preroll + read offset; the delays apply from the
+                // first frame.
+                AvCapacity cap;
+                cap.known = true;
+                cap.output = true;
+                cap.frameRate = rate;
+                cap.interlaced = _videoReader->interlaced();
+                cap.videoGrainCount = _videoReader->grainCount();
+                for (auto const& af : _audioFlows)
+                {
+                    if (af.reader)
+                    {
+                        auto const length = af.reader->bufferLength();
+                        cap.audioBufferLength = cap.audioBufferLength == 0 ? length : std::min(cap.audioBufferLength, length);
+                    }
+                }
+                cap.prerollFrames = static_cast<int>(preroll);
+                cap.readOffsetFrames = _readOffset;
+                cap.maxSamplesPerFrame = _maxSamplesPerFrame;
+                _av->setCapacity(cap);
+                std::lock_guard const lock{_scheduleMutex};
+                _avApplied = AvApplied{};
+                applyAvDelay();
+            }
+            std::uint64_t const behind = preroll + videoReadBehind();
             std::uint64_t start = currentIndex > behind ? currentIndex - behind : 0;
             // A mirrored source arrives a grain or two late, and a mirror
             // created by this route has no history yet: start no later than
@@ -595,7 +635,7 @@ namespace mxldl::channel
                 // grains it has, and the offset is there from the start
                 // instead of building up through late repeats (slips).
                 auto const first = sourceHead;
-                auto const need = first + static_cast<std::uint64_t>(_readOffset) + preroll;
+                auto const need = first + videoReadBehind() + preroll;
                 auto const offsetUntil = steadyNowNs() + (need - first + 3) * _periodNs;
                 while (sourceHead < need && _running.load() && steadyNowNs() < offsetUntil)
                 {
@@ -793,7 +833,21 @@ namespace mxldl::channel
             if (_sync)
             {
                 // Interlaced: the time of the frame's second field.
-                auto const timestamp = _videoReader->syncTimestamp(grainIndex);
+                auto timestamp = _videoReader->syncTimestamp(grainIndex);
+                if (timestamp != std::numeric_limits<std::uint64_t>::max())
+                {
+                    // A/V sync (§3.11): the audio of this frame is read at
+                    // the output position (+ video delay) less the audio
+                    // delay. When that is later than the video grain, wait
+                    // for the later time: it covers both.
+                    auto const later = static_cast<std::int64_t>(_avApplied.videoFrames) * static_cast<std::int64_t>(_mode.rateDenominator) *
+                                           1'000'000'000LL / static_cast<std::int64_t>(_mode.rateNumerator) -
+                                       _avApplied.audioSamples * 1'000'000'000LL / kAvAudioRate;
+                    if (later > 0 && !_audioFlows.empty())
+                    {
+                        timestamp += static_cast<std::uint64_t>(later);
+                    }
+                }
                 if (timestamp != std::numeric_limits<std::uint64_t>::max())
                 {
                     // One wait covers the video grain and the audio sample at
@@ -854,7 +908,7 @@ namespace mxldl::channel
                         setVideoStalled(false);
                         _lateSinceNs.store(0);
                         bool const invalid = grain.payload == nullptr || (grain.info.flags & MXL_GRAIN_FLAG_INVALID) != 0;
-                        auto const offset = static_cast<std::uint64_t>(_readOffset);
+                        auto const offset = videoReadBehind();
                         if (invalid && (wasStalled || head > grainIndex + offset + 1))
                         {
                             // A gap the source marked invalid after it
@@ -1067,6 +1121,10 @@ namespace mxldl::channel
         std::uint64_t idx = 0;
         {
             std::lock_guard const lock{_scheduleMutex};
+            if (_av->generation() != _avGeneration)
+            {
+                applyAvDelay(); // a new request (§3.11), from the next frame on
+            }
             idx = _nextGrainIndex++;
         }
         // When did this frame complete? The call time, when the call came
@@ -1131,9 +1189,13 @@ namespace mxldl::channel
         std::lock_guard const lock{_scheduleMutex};
         ++_audioEndFrame;
         // The block of one frame on the TAI sample grid: 1920 samples at 25
-        // frames/s, 1602/1601 at 29.97.
-        auto const blockEnd = util::audioSampleIndexOfFrame(_videoRate, _audioEndFrame);
-        auto const blockSamples = static_cast<std::size_t>(blockEnd - util::audioSampleIndexOfFrame(_videoRate, _audioEndFrame - 1));
+        // frames/s, 1602/1601 at 29.97. A/V sync (§3.11): the frame of the
+        // output position (video read position + video delay), read the
+        // audio delay earlier.
+        auto const outFrame = _audioEndFrame + static_cast<std::uint64_t>(_avApplied.videoFrames);
+        auto const audioDelay = static_cast<std::uint64_t>(_avApplied.audioSamples);
+        auto const blockEnd = util::audioSampleIndexOfFrame(_videoRate, outFrame) - audioDelay;
+        auto const blockSamples = static_cast<std::size_t>(util::audioSampleIndexOfFrame(_videoRate, outFrame) - util::audioSampleIndexOfFrame(_videoRate, outFrame - 1));
         auto const deckChannels = static_cast<std::size_t>(_cfg.audioChannelCount);
         // Same deadline as the last video read: this callback holds
         // _callbackMutex, so its wait delays the next video completion.
@@ -1814,7 +1876,7 @@ namespace mxldl::channel
 
     std::int64_t OutputChannel::resumeAt(std::uint64_t grainIndex, std::uint64_t head, mxlbridge::VideoReader::Grain& grain, mxlStatus& status)
     {
-        auto const offset = static_cast<std::uint64_t>(_readOffset);
+        auto const offset = videoReadBehind();
         if (head < offset || head - offset <= grainIndex)
         {
             return 0;
@@ -1848,6 +1910,78 @@ namespace mxldl::channel
         }
         _lateRunCount.fetch_add(1);
         _lateLastNs.store(nowNs);
+    }
+
+    std::uint64_t OutputChannel::videoReadBehind() const
+    {
+        return static_cast<std::uint64_t>(_readOffset) + static_cast<std::uint64_t>(_avApplied.videoFrames);
+    }
+
+    void OutputChannel::applyAvDelay()
+    {
+        auto const [requested, gen] = _av->take();
+        auto const cap = _av->capacity();
+        auto const previous = _avApplied;
+        auto const fitted = fitAvDelay(requested, cap);
+        AvApplied next;
+        if (auto const* applied = std::get_if<AvApplied>(&fitted))
+        {
+            next = *applied;
+        }
+        else
+        {
+            // Keep the delays in effect when they still fit, else none.
+            auto const kept = avAppliedFor(previous.videoFrames, previous.audioSamples, cap.frameRate, cap.interlaced);
+            next = avFitError(kept, cap) ? AvApplied{} : kept;
+            log::warn("av_delay_rejected",
+                {
+                    {"channel_index", _cfg.index},
+                    {"channel_label", _cfg.label},
+                    {"video_delay_ms", requested.videoMs},
+                    {"audio_delay_ms", requested.audioMs},
+                    {"details", std::get<std::string>(fitted)},
+                });
+        }
+        // The video reads `delta` frames further back from the next frame on
+        // (a jump back shows older frames again; a jump forward skips them).
+        // The audio's frame moves with it, so with the video delay added back
+        // its read position does not move: only the audio delay's change
+        // moves it (a few ms played again or skipped).
+        auto const delta = next.videoFrames - previous.videoFrames;
+        if (delta != 0)
+        {
+            auto const shift = [delta](std::uint64_t v) {
+                auto const moved = static_cast<std::int64_t>(v) - delta;
+                return moved > 0 ? static_cast<std::uint64_t>(moved) : std::uint64_t{0};
+            };
+            _nextGrainIndex = shift(_nextGrainIndex);
+            _audioEndFrame = shift(_audioEndFrame);
+        }
+        _avApplied = next;
+        _avGeneration = gen;
+        if (std::holds_alternative<AvApplied>(fitted))
+        {
+            _av->markApplied(gen, next);
+        }
+        else
+        {
+            _av->markFailed(gen, std::get<std::string>(fitted), next);
+        }
+        _avVideoGauge->set(next.videoMs);
+        _avAudioGauge->set(next.audioMs);
+        if (!(next == previous))
+        {
+            log::info("av_delay_applied",
+                {
+                    {"channel_index", _cfg.index},
+                    {"channel_label", _cfg.label},
+                    {"direction", "output"},
+                    {"video_delay_ms", requested.videoMs},
+                    {"audio_delay_ms", requested.audioMs},
+                    {"video_frames", next.videoFrames},
+                    {"audio_samples", next.audioSamples},
+                });
+        }
     }
 
     void OutputChannel::capReadOffset(std::uint64_t preroll)
@@ -1925,7 +2059,7 @@ namespace mxldl::channel
         {
             return 0;
         }
-        auto const offset = static_cast<std::uint64_t>(_readOffset);
+        auto const offset = videoReadBehind();
         if (head <= grainIndex + offset + kCatchUpGrains)
         {
             _behindSinceNs = 0;

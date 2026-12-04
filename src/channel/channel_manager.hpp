@@ -79,6 +79,31 @@ namespace mxldl::channel
         };
 
         [[nodiscard]] std::vector<ChannelView> channels() const;
+
+        /// A/V sync (§3.11): one channel's delays as `GET /api/v1/av` lists
+        /// them.
+        struct AvView
+        {
+            int index = 0;
+            std::string id; // the channel label (CHx_LABEL)
+            config::Direction direction = config::Direction::Input;
+            AvDelayControl::View av;
+        };
+        [[nodiscard]] std::vector<AvView> avViews() const;
+
+        /// Result of setAvDelay: the channel's entry, or an HTTP status
+        /// (404 unknown channel, 422 does not fit) with a message.
+        struct AvSetError
+        {
+            int status = 422;
+            std::string message;
+        };
+        /// The channel whose label is `id`, else whose index is `id`.
+        [[nodiscard]] std::optional<AvView> findAv(std::string const& id) const;
+        /// Sets a channel's delays live (no restart). Checked against the
+        /// channel's rings when its flows are open; waits up to `waitMs` for
+        /// the channel to apply them.
+        std::variant<AvView, AvSetError> setAvDelay(std::string const& id, AvDelayMs const& ms, int waitMs = 120);
         [[nodiscard]] int healthyCount() const;
         [[nodiscard]] std::size_t totalCount() const;
 
@@ -88,7 +113,12 @@ namespace mxldl::channel
             config::ChannelConfig cfg;
             std::unique_ptr<InputChannel> input;
             std::unique_ptr<OutputChannel> output;
+            /// A/V delays (§3.11): kept across restarts of the channel.
+            std::shared_ptr<AvDelayControl> av;
         };
+        static std::shared_ptr<AvDelayControl> makeAv(config::ChannelConfig const& ch);
+        /// The entry whose label is `id`, else whose index is `id` (_mutex held).
+        Entry const* findEntry(std::string const& id) const;
 
         void startEntry(Entry& entry);
         static void stopEntry(Entry& entry);

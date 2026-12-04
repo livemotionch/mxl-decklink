@@ -172,13 +172,20 @@ longer valid comes up with `master_enable` false (log
 
 ### HTTP API
 
-Always: `GET /livez`, `GET /readyz`, `GET /statusz`, `GET /metrics`, `GET /api/v1/config/export`, `POST /api/v1/config/import`.
+Always: `GET /livez`, `GET /readyz`, `GET /statusz`, `GET /metrics`, `GET /api/v1/config/export`, `POST /api/v1/config/import`, `GET /api/v1/av`, `GET`/`PUT /api/v1/av/{id}`.
 
 With `WEB_ENABLE=true`: `GET /`, `GET /api/status`, `GET /api/card`, `GET /api/config`, `PUT /api/config`, `GET /api/domains`, `POST /api/domains`, `GET /api/flows`.
 
 The export document is `{"settings":{...}}` of the config file. It contains no secrets (this function stores none). Import replaces that file. Environment variables still win on the next start.
 
 Settings are listed in `SPECIFICATION.md` §4. `CHx_SDI_LEVEL` (`A`, `B`, `driver`; default `A`) sets an output's 3G-SDI level before it starts: `A` is SMPTE Level A on a single link for HD modes (1080p50 then shows as 1080p50, not 1080i50, on receivers that read Level B as interlaced); `driver` keeps the Desktop Video setting. A card without Level A support keeps the driver's setting (log `sdi_level_not_set`). The effective level is in `/api/card` and `/statusz` (`sdi_output`). On the platform, set `NMOS_SEED`, `NMOS_TAGS`, `NMOS_REGISTRY_ADDRESS`, `NMOS_DNS_SD=false`, `MXL_OUTPUT_DOMAIN_DIR`, `MXL_DOMAIN_SCAN_PATH=/Volumes/mxl`, and `MXL_CLEANUP_ON_EXIT=true`. Leave `NMOS_HOST_ADDRESS` unset so the pod IP is announced.
+
+A/V sync (SPECIFICATION §3.11): each channel has a video and an audio delay (0..1000 ms). An input stamps that path that much later, an output reads it that much later. The video delay is rounded up to whole frames and the excess is added to the audio delay (50p, video 30 ms: 2 frames, audio + 10 ms). Start values come from `CHx_AV_VIDEO_DELAY_MS` and `CHx_AV_AUDIO_DELAY_MS`; `PUT /api/v1/av/{id}` with `{"video_delay_ms": 0, "audio_delay_ms": 40}` changes them live, without a restart (`{id}`: the channel's `CHx_LABEL`, URL-encoded, or its index). A delay the flows' history cannot hold is rejected with 422 (with the default 200 ms history: inputs 80 ms video at 50p and 100 ms audio, outputs with preroll 3 80 ms video and 120 ms audio; raise `MXL_HISTORY_DURATION_MS` for more). Gauge `mxl_decklink_av_delay_ms{channel,essence}`.
+
+```sh
+curl -s localhost:8080/api/v1/av
+curl -s -X PUT localhost:8080/api/v1/av/SDI%20in%202 -d '{"video_delay_ms": 0, "audio_delay_ms": 40}'
+```
 
 Fill+key input (SPECIFICATION §3.3): a CG sends fill and key on two ports of the card. One input channel captures both and writes one `video/v210a` flow (fill plane, then the 10-bit key plane), which the vision mixer keys with its alpha.
 

@@ -45,6 +45,8 @@ namespace mxldl::ops
         HttpResponse apiDomainsGet();
         HttpResponse apiDomainsPost(HttpRequest const& req);
         HttpResponse apiFlowsGet(HttpRequest const& req);
+        HttpResponse apiAvGet();
+        HttpResponse apiAvPut(std::string const& id, HttpRequest const& req);
 
         config::Config const& _activeCfg;
         config::ConfigStore& _store;

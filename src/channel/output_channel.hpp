@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "channel/avdelay.hpp"
 #include "channel/reopen_schedule.hpp"
 #include "channel/state.hpp"
 #include "config/config.hpp"
@@ -27,7 +28,7 @@ namespace mxldl::channel
     {
     public:
         OutputChannel(config::Config const& globalCfg, config::ChannelConfig const& chCfg, dl::ISubDevice& subDevice, mxlbridge::Domain& domain,
-            ops::Registry& metrics, std::string cardIdLabel);
+            ops::Registry& metrics, std::string cardIdLabel, std::shared_ptr<AvDelayControl> av = nullptr);
         ~OutputChannel();
 
         OutputChannel(OutputChannel const&) = delete;
@@ -121,6 +122,13 @@ namespace mxldl::channel
         [[nodiscard]] std::int64_t catchUp(std::uint64_t grainIndex, std::uint64_t head, bool now);
         /// Bring-up: CHx_READ_OFFSET_GRAINS within the flows' history.
         void capReadOffset(std::uint64_t preroll);
+        /// A/V sync (§3.11): applies a new request or capacity (_scheduleMutex
+        /// held). The video read position moves back by the change in frames
+        /// and the audio's frame with it, so the audio stays continuous.
+        void applyAvDelay();
+        /// Grains the video reads behind the newest one: read offset + video
+        /// delay.
+        [[nodiscard]] std::uint64_t videoReadBehind() const;
         /// The source jumped ahead of the read position (it resumed after a
         /// stall, or the read fell out of its history): read its newest grain
         /// (less the read offset) into `grain`/`status` and return the grains
@@ -193,6 +201,18 @@ namespace mxldl::channel
         // a frame has no whole number of samples (29.97, 59.94).
         std::uint64_t _audioEndFrame = 0;
         std::size_t _maxSamplesPerFrame = 0; // largest block (ceil(48000 / frame rate))
+
+        // A/V sync (§3.11), _scheduleMutex: video reads _avApplied.videoFrames
+        // behind the output position, audio _avApplied.audioSamples behind
+        // it. The output position is _nextGrainIndex + videoFrames; the
+        // audio's frame _audioEndFrame follows the video read position as
+        // before, its samples end at sample(_audioEndFrame + videoFrames) -
+        // audioSamples.
+        std::shared_ptr<AvDelayControl> _av;
+        std::uint64_t _avGeneration = 0;
+        AvApplied _avApplied;
+        ops::Gauge* _avVideoGauge = nullptr;
+        ops::Gauge* _avAudioGauge = nullptr;
 
         // Late/drop rate tracking for preroll reset (§2.4).
         std::uint64_t _recentLateOrDropped = 0;

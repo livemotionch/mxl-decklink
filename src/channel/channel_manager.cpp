@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "channel_manager.hpp"
 
+#include <chrono>
 #include <cstdio>
+#include <thread>
 
 #include "util/logging.hpp"
 
@@ -25,8 +27,13 @@ namespace mxldl::channel
     {
         for (auto const& ch : cfg.channels)
         {
-            _entries.emplace(ch.index, Entry{ch, nullptr, nullptr});
+            _entries.emplace(ch.index, Entry{ch, nullptr, nullptr, makeAv(ch)});
         }
+    }
+
+    std::shared_ptr<AvDelayControl> ChannelManager::makeAv(config::ChannelConfig const& ch)
+    {
+        return std::make_shared<AvDelayControl>(AvDelayMs{ch.avVideoDelayMs, ch.avAudioDelayMs});
     }
 
     ChannelManager::~ChannelManager()
@@ -45,7 +52,7 @@ namespace mxldl::channel
             {
                 keySub = &_card.subDevice(static_cast<std::size_t>(*entry.cfg.keySubdeviceIndex));
             }
-            entry.input = std::make_unique<InputChannel>(_globalCfg, entry.cfg, sub, _domain, _metrics, idLabel, keySub);
+            entry.input = std::make_unique<InputChannel>(_globalCfg, entry.cfg, sub, _domain, _metrics, idLabel, keySub, entry.av);
             if (_runtimeFlows)
             {
                 entry.input->setRuntimeFlowsHandler(_runtimeFlows);
@@ -54,7 +61,7 @@ namespace mxldl::channel
         }
         else
         {
-            entry.output = std::make_unique<OutputChannel>(_globalCfg, entry.cfg, sub, _domain, _metrics, idLabel);
+            entry.output = std::make_unique<OutputChannel>(_globalCfg, entry.cfg, sub, _domain, _metrics, idLabel, entry.av);
             entry.output->start();
         }
     }
@@ -174,7 +181,7 @@ namespace mxldl::channel
             auto const it = _entries.find(ch.index);
             if (it == _entries.end())
             {
-                auto& entry = _entries.emplace(ch.index, Entry{ch, nullptr, nullptr}).first->second;
+                auto& entry = _entries.emplace(ch.index, Entry{ch, nullptr, nullptr, makeAv(ch)}).first->second;
                 if (_started)
                 {
                     startEntry(entry);
@@ -182,8 +189,25 @@ namespace mxldl::channel
                 log::info("channel_added", {{"channel_index", ch.index}, {"channel_label", ch.label}});
                 result.added.push_back(ch.index);
             }
+            else if (!(it->second.cfg == ch) && it->second.cfg.sameExceptAvDelay(ch))
+            {
+                // Only the A/V delays changed (§3.11): applied live, no restart.
+                it->second.cfg = ch;
+                it->second.av->request(AvDelayMs{ch.avVideoDelayMs, ch.avAudioDelayMs});
+                log::info("channel_av_delay_changed",
+                    {
+                        {"channel_index", ch.index},
+                        {"channel_label", ch.label},
+                        {"video_delay_ms", ch.avVideoDelayMs},
+                        {"audio_delay_ms", ch.avAudioDelayMs},
+                    });
+            }
             else if (!(it->second.cfg == ch))
             {
+                if (it->second.cfg.avVideoDelayMs != ch.avVideoDelayMs || it->second.cfg.avAudioDelayMs != ch.avAudioDelayMs)
+                {
+                    it->second.av->request(AvDelayMs{ch.avVideoDelayMs, ch.avAudioDelayMs});
+                }
                 // §7.5.3: restart only the affected channel.
                 log::info("channel_reconfigured", {{"channel_index", ch.index}, {"channel_label", ch.label}});
                 stopEntry(it->second);
@@ -285,6 +309,89 @@ namespace mxldl::channel
             out.push_back(std::move(v));
         }
         return out;
+    }
+
+    ChannelManager::Entry const* ChannelManager::findEntry(std::string const& id) const
+    {
+        for (auto const& [idx, entry] : _entries)
+        {
+            if (entry.cfg.label == id)
+            {
+                return &entry;
+            }
+        }
+        if (!id.empty() && id.size() <= 3 && id.find_first_not_of("0123456789") == std::string::npos)
+        {
+            auto const it = _entries.find(std::stoi(id));
+            if (it != _entries.end())
+            {
+                return &it->second;
+            }
+        }
+        return nullptr;
+    }
+
+    std::vector<ChannelManager::AvView> ChannelManager::avViews() const
+    {
+        std::lock_guard const lock{_mutex};
+        std::vector<AvView> out;
+        out.reserve(_entries.size());
+        for (auto const& [idx, entry] : _entries)
+        {
+            out.push_back(AvView{idx, entry.cfg.label, entry.cfg.direction, entry.av->view()});
+        }
+        return out;
+    }
+
+    std::optional<ChannelManager::AvView> ChannelManager::findAv(std::string const& id) const
+    {
+        std::lock_guard const lock{_mutex};
+        auto const* entry = findEntry(id);
+        if (entry == nullptr)
+        {
+            return std::nullopt;
+        }
+        return AvView{entry->cfg.index, entry->cfg.label, entry->cfg.direction, entry->av->view()};
+    }
+
+    std::variant<ChannelManager::AvView, ChannelManager::AvSetError> ChannelManager::setAvDelay(std::string const& id, AvDelayMs const& ms, int waitMs)
+    {
+        std::shared_ptr<AvDelayControl> av;
+        AvView view;
+        {
+            std::lock_guard const lock{_mutex};
+            auto* entry = const_cast<Entry*>(findEntry(id));
+            if (entry == nullptr)
+            {
+                return AvSetError{404, "no channel " + id};
+            }
+            auto const fitted = fitAvDelay(ms, entry->av->capacity());
+            if (auto const* err = std::get_if<std::string>(&fitted))
+            {
+                return AvSetError{422, *err};
+            }
+            entry->cfg.avVideoDelayMs = ms.videoMs;
+            entry->cfg.avAudioDelayMs = ms.audioMs;
+            entry->av->request(ms);
+            av = entry->av;
+            view = AvView{entry->cfg.index, entry->cfg.label, entry->cfg.direction, {}};
+            log::info("av_delay_requested",
+                {
+                    {"channel_index", entry->cfg.index},
+                    {"channel_label", entry->cfg.label},
+                    {"video_delay_ms", ms.videoMs},
+                    {"audio_delay_ms", ms.audioMs},
+                });
+        }
+        // A running channel applies it with its next frame.
+        auto const until = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
+        view.av = av->view();
+        while (view.av.state == "pending" && std::chrono::steady_clock::now() < until)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            view.av = av->view();
+        }
+        return view;
     }
 
     int ChannelManager::healthyCount() const

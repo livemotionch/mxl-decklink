@@ -47,6 +47,20 @@ namespace mxldl::ops
             return jsonResponse(status, "{\"error\":" + jstr(message) + "}");
         }
 
+        /// One channel of `GET /api/v1/av` (A/V sync contract v1, §3.11).
+        std::string avEntryJson(channel::ChannelManager::AvView const& v)
+        {
+            auto const& a = v.av;
+            std::ostringstream out;
+            out << "{\"id\":" << jstr(v.id) << ",\"index\":" << v.index
+                << ",\"direction\":" << jstr(v.direction == config::Direction::Input ? "input" : "output")
+                << ",\"video_delay_ms\":" << channel::avNumber(a.requested.videoMs) << ",\"audio_delay_ms\":" << channel::avNumber(a.requested.audioMs)
+                << ",\"applied\":{\"video_frames\":" << a.applied.videoFrames << ",\"audio_samples\":" << a.applied.audioSamples
+                << ",\"video_ms\":" << channel::avNumber(a.applied.videoMs) << ",\"audio_ms\":" << channel::avNumber(a.applied.audioMs) << "}"
+                << ",\"state\":" << jstr(a.state) << ",\"error\":" << jopt(a.error) << "}";
+            return out.str();
+        }
+
         char const* audioSampleTypeName(config::AudioSampleType t)
         {
             return t == config::AudioSampleType::Int16 ? "16bit" : "32bit";
@@ -195,6 +209,26 @@ namespace mxldl::ops
                 return jsonResponse(200, "{\"restart_required\":true}");
             }
 
+            // A/V sync (§3.11): always served, the stack sets the delays.
+            if (req.path == "/api/v1/av" && req.method == "GET")
+            {
+                return apiAvGet();
+            }
+            if (req.path.rfind("/api/v1/av/", 0) == 0)
+            {
+                auto const id = channel::percentDecode(std::string_view(req.path).substr(std::string_view("/api/v1/av/").size()));
+                if (req.method == "GET")
+                {
+                    auto const v = _channels.findAv(id);
+                    return v ? jsonResponse(200, avEntryJson(*v)) : jsonError(404, "no channel " + id);
+                }
+                if (req.method == "PUT")
+                {
+                    return apiAvPut(id, req);
+                }
+                return jsonError(405, "method not allowed");
+            }
+
             // UI + API only with WEB_ENABLE=true (§7.5.5).
             if (!_activeCfg.webEnable)
             {
@@ -239,6 +273,40 @@ namespace mxldl::ops
             log::error("webapi_exception", {{"path", req.path}, {"details", e.what()}});
             return jsonError(500, e.what());
         }
+    }
+
+    HttpResponse WebService::apiAvGet()
+    {
+        std::ostringstream out;
+        out << "{\"version\":1,\"channels\":[";
+        bool first = true;
+        for (auto const& v : _channels.avViews())
+        {
+            out << (first ? "" : ",") << avEntryJson(v);
+            first = false;
+        }
+        out << "]}";
+        return jsonResponse(200, out.str());
+    }
+
+    HttpResponse WebService::apiAvPut(std::string const& id, HttpRequest const& req)
+    {
+        auto const current = _channels.findAv(id);
+        if (!current)
+        {
+            return jsonError(404, "no channel " + id);
+        }
+        auto const parsed = channel::parseAvDelayBody(req.body, current->av.requested);
+        if (auto const* err = std::get_if<std::string>(&parsed))
+        {
+            return jsonError(422, *err);
+        }
+        auto const result = _channels.setAvDelay(id, std::get<channel::AvDelayMs>(parsed));
+        if (auto const* err = std::get_if<channel::ChannelManager::AvSetError>(&result))
+        {
+            return jsonError(err->status, err->message);
+        }
+        return jsonResponse(200, avEntryJson(std::get<channel::ChannelManager::AvView>(result)));
     }
 
     HttpResponse WebService::apiStatus()

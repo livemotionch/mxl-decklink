@@ -381,3 +381,29 @@ TEST_CASE("invalid enum values are rejected")
     vars["MXL_DECKLINK_CARD_PROFILE"] = "full";
     CHECK_THROWS_AS(config::loadConfig(envOf(vars)), config::ConfigError);
 }
+
+TEST_CASE("CHx_AV_VIDEO_DELAY_MS / CHx_AV_AUDIO_DELAY_MS: start values of the A/V delays, 0..1000 ms")
+{
+    auto vars = minimalMultiChannel();
+    auto cfg = config::loadConfig(envOf(vars));
+    CHECK(cfg.channels[0].avVideoDelayMs == 0.0);
+    CHECK(cfg.channels[0].avAudioDelayMs == 0.0);
+
+    vars["CH0_AV_VIDEO_DELAY_MS"] = "30";
+    vars["CH0_AV_AUDIO_DELAY_MS"] = "12.5";
+    cfg = config::loadConfig(envOf(vars));
+    CHECK(cfg.channels[0].avVideoDelayMs == 30.0);
+    CHECK(cfg.channels[0].avAudioDelayMs == 12.5);
+
+    vars["CH0_AV_AUDIO_DELAY_MS"] = ""; // empty: none
+    cfg = config::loadConfig(envOf(vars));
+    CHECK(cfg.channels[0].avAudioDelayMs == 0.0);
+
+    for (char const* bad : {"-1", "1000.5", "40ms", "abc"})
+    {
+        CAPTURE(bad);
+        auto v = vars;
+        v["CH0_AV_VIDEO_DELAY_MS"] = bad;
+        CHECK_THROWS_AS(config::loadConfig(envOf(v)), config::ConfigError);
+    }
+}

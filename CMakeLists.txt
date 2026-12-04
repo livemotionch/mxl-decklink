@@ -134,6 +134,7 @@ add_library(mxl-decklink-core STATIC
     src/decklink/diagnose.cpp
     src/decklink/sdk/sdkbackend.cpp
     src/decklink/mock/mockbackend.cpp
+    src/channel/avdelay.cpp
     src/channel/input_channel.cpp
     src/channel/fillkey_pairer.cpp
     src/channel/output_channel.cpp
@@ -212,6 +213,7 @@ if(MXL_DECKLINK_BUILD_TESTS)
         tests/unit/test_interlace.cpp
         tests/unit/test_diagnose.cpp
         tests/unit/test_fillkey.cpp
+        tests/unit/test_avdelay.cpp
     )
     target_link_libraries(unit-tests PRIVATE mxl-decklink-core)
     add_test(NAME unit-tests COMMAND unit-tests)

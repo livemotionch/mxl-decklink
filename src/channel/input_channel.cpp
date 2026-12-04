@@ -49,13 +49,15 @@ namespace mxldl::channel
     }
 
     InputChannel::InputChannel(config::Config const& globalCfg, config::ChannelConfig const& chCfg, dl::ISubDevice& subDevice,
-        mxlbridge::Domain& domain, ops::Registry& metrics, std::string cardIdLabel, dl::ISubDevice* keySubDevice)
+        mxlbridge::Domain& domain, ops::Registry& metrics, std::string cardIdLabel, dl::ISubDevice* keySubDevice,
+        std::shared_ptr<AvDelayControl> av)
         : _globalCfg(globalCfg)
         , _cfg(chCfg)
         , _subDevice(subDevice)
         , _domain(domain)
         , _cardIdLabel(std::move(cardIdLabel))
         , _keySubDevice(keySubDevice)
+        , _av(av ? std::move(av) : std::make_shared<AvDelayControl>(AvDelayMs{chCfg.avVideoDelayMs, chCfg.avAudioDelayMs}))
     {
         _useHardwareTimestamps.store(globalCfg.timestampSource == config::TimestampSourceCfg::Hardware);
         _status.setActiveVideoFlowId(_cfg.videoFlowId.toString());
@@ -82,6 +84,19 @@ namespace mxldl::channel
             labels);
         _callbackDuration =
             &metrics.histogram("mxl_decklink_callback_duration_seconds", "DeckLink callback duration", ops::Registry::latencyBuckets(), labels);
+        {
+            // A/V sync (§3.11): the applied delay, after rounding.
+            auto avLabels = labels;
+            avLabels.emplace_back("channel", _cfg.label);
+            auto videoLabels = avLabels;
+            videoLabels.emplace_back("essence", "video");
+            avLabels.emplace_back("essence", "audio");
+            char const* const help = "A/V sync: applied delay of the path in ms (inputs: stamped later; video in whole frames, its excess added to audio)";
+            _avVideoGauge = &metrics.gauge("mxl_decklink_av_delay_ms", help, videoLabels);
+            _avAudioGauge = &metrics.gauge("mxl_decklink_av_delay_ms", help, avLabels);
+            _avVideoGauge->set(0);
+            _avAudioGauge->set(0);
+        }
 
         if (_cfg.isFillKey())
         {
@@ -429,6 +444,7 @@ namespace mxldl::channel
         std::optional<util::Uuid> const& ancId)
     {
         std::lock_guard const lock{_writerMutex};
+        _videoGrainEnd = 0;
         _writerInterlaced = mode.interlaced;
         _keyExpectWidth.store(mode.width);
         _keyExpectHeight.store(mode.height);
@@ -520,6 +536,27 @@ namespace mxldl::channel
             _ancWriter = std::make_unique<mxlbridge::AncWriter>(_domain, np);
         }
 
+        // A/V sync (§3.11): what the new rings can hold ahead of real time.
+        // A new capacity bumps the generation: the capture thread applies the
+        // request again for this mode.
+        {
+            AvCapacity cap;
+            cap.known = true;
+            cap.output = false;
+            cap.frameRate = mxlRational{mode.rateNumerator, mode.rateDenominator};
+            cap.interlaced = mode.interlaced;
+            cap.videoGrainCount = _videoWriter ? static_cast<std::uint32_t>(_videoWriter->actualGrainCount()) : 0;
+            for (auto const& afw : _audioFlows)
+            {
+                if (afw.writer)
+                {
+                    auto const length = afw.writer->bufferLength();
+                    cap.audioBufferLength = cap.audioBufferLength == 0 ? length : std::min(cap.audioBufferLength, length);
+                }
+            }
+            _av->setCapacity(cap);
+        }
+
         bool const anyWriter = static_cast<bool>(_videoWriter) || !_audioFlows.empty() || static_cast<bool>(_ancWriter);
         _writersValid.store(anyWriter);
         _flowWriterActive->set(anyWriter ? 1 : 0);
@@ -538,6 +575,68 @@ namespace mxldl::channel
         _audioFlows.clear();
         _ancWriter.reset();
         _flowWriterActive->set(0);
+    }
+
+    void InputChannel::applyAvDelay()
+    {
+        auto const [requested, gen] = _av->take();
+        auto const cap = _av->capacity();
+        auto const previous = _avApplied;
+        auto const fitted = fitAvDelay(requested, cap);
+        AvApplied next;
+        if (auto const* applied = std::get_if<AvApplied>(&fitted))
+        {
+            next = *applied;
+        }
+        else
+        {
+            // Keep the delays in effect (frames and samples) when they still
+            // fit these rings, else none (a new format with a shorter ring).
+            auto const kept = avAppliedFor(previous.videoFrames, previous.audioSamples, cap.frameRate, cap.interlaced);
+            next = avFitError(kept, cap) ? AvApplied{} : kept;
+            log::warn("av_delay_rejected",
+                {
+                    {"channel_index", _cfg.index},
+                    {"channel_label", _cfg.label},
+                    {"video_delay_ms", requested.videoMs},
+                    {"audio_delay_ms", requested.audioMs},
+                    {"details", std::get<std::string>(fitted)},
+                });
+        }
+        if (_audioIndexValid && next.audioSamples != previous.audioSamples)
+        {
+            // The next packet continues at the index moved by the change: a
+            // gap (silence) when the delay grows; when it shrinks, the
+            // writer refuses samples before its last one until the index
+            // passes it (a skip).
+            auto const delta = next.audioSamples - previous.audioSamples;
+            _nextAudioEndIndex = static_cast<std::uint64_t>(static_cast<std::int64_t>(_nextAudioEndIndex) + delta);
+        }
+        _avApplied = next;
+        _avGeneration = gen;
+        if (std::holds_alternative<AvApplied>(fitted))
+        {
+            _av->markApplied(gen, next);
+        }
+        else
+        {
+            _av->markFailed(gen, std::get<std::string>(fitted), next);
+        }
+        _avVideoGauge->set(next.videoMs);
+        _avAudioGauge->set(next.audioMs);
+        if (!(next == previous))
+        {
+            log::info("av_delay_applied",
+                {
+                    {"channel_index", _cfg.index},
+                    {"channel_label", _cfg.label},
+                    {"direction", "input"},
+                    {"video_delay_ms", requested.videoMs},
+                    {"audio_delay_ms", requested.audioMs},
+                    {"video_frames", next.videoFrames},
+                    {"audio_samples", next.audioSamples},
+                });
+        }
     }
 
     std::uint64_t InputChannel::frameTimestampTai(dl::VideoFrameView const& video)
@@ -597,6 +696,11 @@ namespace mxldl::channel
             return;
         }
 
+        if (_av->generation() != _avGeneration)
+        {
+            applyAvDelay();
+        }
+
         auto const tai = frameTimestampTai(video);
         // Interlaced (util/interlace.hpp): frame k from the frame's start
         // time at the frame rate (the frame arrives one frame period after it
@@ -618,6 +722,9 @@ namespace mxldl::channel
             }
             grainIndex = ::mxlTimestampToIndex(&rate, tai);
         }
+        // A/V sync (§3.11): the video stamped later by whole frames (both
+        // fields of an interlaced frame). Fill+key and ANC follow this index.
+        grainIndex += static_cast<std::uint64_t>(_avApplied.videoGrains);
 
         if (!_videoWriter)
         {
@@ -643,6 +750,13 @@ namespace mxldl::channel
             {
                 _pairer->onFill(fill);
             }
+            _framesTotal->inc();
+            _status.framesTotal.fetch_add(1);
+        }
+        else if (_videoGrainEnd != 0 && grainIndex < _videoGrainEnd)
+        {
+            // The video delay shrank (§3.11): this frame's grains are
+            // already written; the picture holds until the index passes them.
             _framesTotal->inc();
             _status.framesTotal.fetch_add(1);
         }
@@ -687,6 +801,7 @@ namespace mxldl::channel
             _status.grainsCommitted.fetch_add(grains);
             _status.lastFrameTaiNs.store(tai);
             _headIndexGauge->set(static_cast<double>(grainIndex + grains - 1));
+            _videoGrainEnd = grainIndex + grains;
         }
         else
         {
@@ -701,7 +816,8 @@ namespace mxldl::channel
         if (audio != nullptr && !_audioFlows.empty())
         {
             mxlRational const audioRate{48000, 1};
-            auto const nowEnd = ::mxlTimestampToIndex(&audioRate, tai);
+            // A/V sync (§3.11): the audio stamped later by its delay.
+            auto const nowEnd = ::mxlTimestampToIndex(&audioRate, tai) + static_cast<std::uint64_t>(_avApplied.audioSamples);
             if (!_audioIndexValid)
             {
                 _nextAudioEndIndex = nowEnd;

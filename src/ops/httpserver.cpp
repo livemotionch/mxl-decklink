@@ -29,8 +29,11 @@ namespace mxldl::ops
             switch (status)
             {
                 case 200: return "OK";
+                case 400: return "Bad Request";
                 case 404: return "Not Found";
                 case 405: return "Method Not Allowed";
+                case 422: return "Unprocessable Entity";
+                case 500: return "Internal Server Error";
                 case 503: return "Service Unavailable";
                 default: return "Unknown";
             }

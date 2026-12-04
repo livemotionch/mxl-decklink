@@ -249,6 +249,19 @@ Facts: `library.loaded` (false and `devices: []` without the library), `path` (t
 With `MXL_DECKLINK_BACKEND=mock` it lists the mock card (`device_nodes` and `library` are `na`).
 
 ---
+### 3.11 A/V Sync Delays
+
+The stack keeps sound and picture in sync (A/V sync contract v1 of lm-mxl-stack). It computes the numbers; this function applies a **delay ≥ 0 per path and channel**, video and audio, each 0..1000 ms.
+
+- **Input:** the path is stamped that much later than the arrival-based stamp (§3.5). Video: grain index + the delay in frames (interlaced: + 2 field grains per frame, both fields of a frame move together); ANC and the fill+key pairing follow the video's index. Audio: the sample index + the delay in samples. The grains are written ahead of real time (future index), never earlier than today, so no reader reads what is not written yet.
+- **Output:** the path is read that much later. Video reads `delay` frames further behind (the read offset of §2.4 grows by it: preroll, catch-up and resume keep their meaning). Audio reads its block at the output position (video read position + video delay) less the audio delay in samples, on the same TAI grid. The sync-group wait waits for the later of the video grain's time and its audio's time.
+- **Rounding:** the video delay is rounded **up** to whole frames; the excess is added to the audio delay, so the difference stays exact to the sample: `frames = ceil(video / frame)`, `audio = audio + frames × frame − video`, in samples `round(audio × 48)`. 50p, video 30 ms, audio 0: video 2 frames (40 ms), audio 10 ms (480 samples). Both 0 is the behaviour without delays.
+- **Live:** a change applies with the next frame, without a channel restart. It makes one discontinuity on the changed path: on an input a longer video delay leaves a gap of grains MXL marks invalid, a shorter one writes no grain until the index passes the last one written (the picture holds); a longer audio delay leaves silence, a shorter one skips samples. On an output the video shows older frames again or skips them; the audio's position moves only by the change of the audio delay.
+- **Limits:** an input writes ahead, so half of the flow's readable history stays for the readers: video at most (grain count − 2) / 2 grains, audio at most buffer length / 4 samples (200 ms history: 80 ms video at 50p, 100 ms audio). An output reads behind: preroll + read offset + video delay ≤ grain count − 3 frames, and (preroll + read offset + 1) × largest block + audio delay ≤ buffer length / 2 samples (200 ms, preroll 3: 80 ms video, 120 ms audio). A larger delay is rejected (`PUT` 422 with the reason; the delays in effect stay). The domain's `history_duration` (`MXL_HISTORY_DURATION_MS`) sets these limits. A request made while the channel's flows are not open is checked when they open; if it does not fit, the channel keeps the delays in effect (state `error`).
+- **Start values:** `CHx_AV_VIDEO_DELAY_MS`, `CHx_AV_AUDIO_DELAY_MS` (§4.2). A change of only these through `PUT /api/config` applies live too (no restart). Delays set through the API are not persisted; they survive a restart of the channel, not of the process (the stack sets them again).
+- **API** (always served on `WEB_PORT`, also with `WEB_ENABLE=false`): `GET /api/v1/av` → `{"version":1,"channels":[{"id":"<CHx_LABEL>","index":x,"direction":"input"|"output","video_delay_ms":…,"audio_delay_ms":…,"applied":{"video_frames":…,"audio_samples":…,"video_ms":…,"audio_ms":…},"state":"ok"|"pending"|"error","error":null|"…"}]}`. `GET /api/v1/av/{id}` one channel. `PUT /api/v1/av/{id}` `{"video_delay_ms":…,"audio_delay_ms":…}` (a key left out keeps its value) → 200 the channel's entry, 404 unknown channel, 422 invalid or too deep. `{id}` is the channel's label (`CHx_LABEL`, URL-encoded), else its index. The answer waits up to 120 ms for the channel to apply the delays (`pending` while its flows are not open).
+- **Reporting:** gauge `mxl_decklink_av_delay_ms{channel="<label>",essence="video"|"audio"}` (plus the usual channel labels): the delay in effect after rounding. Logs `av_delay_requested`, `av_delay_applied` (`video_frames`, `audio_samples`), `av_delay_rejected` (warning).
+
 ## 4. Configuration Schema (Environment Variables)
 
 All configuration is via environment variables. **No** configuration files inside the container, with one exception: `/etc/blackmagic/BlackmagicPreferences.xml` may be mounted read-only from the host (card-global settings, including NMOS enable on IP cards).
@@ -335,6 +348,8 @@ Multi-channel operation uses **indexed prefixes `CHx_…`** (x = 0..15), one pre
 | `CHx_READER_TIMEOUT_MS` | Integer | `50` | no | Output channels: longest wait for a grain or audio block in a DeckLink callback; never longer than the read deadline of §2.4. |
 | `CHx_SDI_LEVEL` | enum `A`/`B`/`driver` | `A` | no | Output channels: 3G-SDI SMPTE level set before the output starts (§7.1 SDI output signalling). `A` also selects the single link output for HD modes; `driver` leaves the card's setting. |
 | `CHx_READ_OFFSET_GRAINS` | Integer 0..64 | `0` | no | Output channels: read this many grains behind the newest grain (§2.4 read position). 1–2 for mirrored sources with fabrics lag. Adds that many frames of latency. Capped at bring-up to the flows' history (log `read_offset_capped`). |
+| `CHx_AV_VIDEO_DELAY_MS` | Number 0..1000 | `0` | no | A/V sync (§3.11): video delay in ms. Inputs stamp the video that much later, outputs read it that much later. Rounded up to whole frames; the excess goes to the audio. Applied live; `GET`/`PUT /api/v1/av`. |
+| `CHx_AV_AUDIO_DELAY_MS` | Number 0..1000 | `0` | no | A/V sync (§3.11): audio delay in ms. Inputs stamp the audio that much later, outputs read it that much later. Applied live. |
 | `CHx_LABEL` | String | `ch<x>` | no | Human-readable label for logs and metric labels, e.g. `studio-a-cam-1`. |
 
 ### 4.3 ENV Validation
@@ -466,7 +481,7 @@ Each channel is in one of: `init` (0), `healthy` (1), `degraded` (2, e.g. signal
 All channel-scoped Prometheus metrics carry the labels `card_id`, `channel_index`, `channel_label`, `direction`, `subdevice_index` (plus `flow_id` where applicable). Core set:
 
 - Counters: `mxl_decklink_key_missing_total` (fill+key inputs: fills written with a transparent key because their key did not come, §3.3), `mxl_decklink_frames_total`, `mxl_decklink_frames_dropped_total` (inputs: frames lost; outputs: frames the card dropped or that could not be scheduled, output-side trouble only), `mxl_decklink_frames_late_total` (outputs: frames the card displayed late), `mxl_decklink_frames_repeated_total` (outputs, label `reason`: `source_stall` the source stopped writing, `source_late` its grain came after the read deadline and the read position slipped one frame, `flow_reopen` the flow is being re-opened, `read_error` an invalid grain or another read error; §2.4), `mxl_decklink_source_stalls_total` (outputs, label `essence` `video`/`audio`: a reader's source stopped writing, §2.4), `mxl_decklink_signal_lost_total`, `mxl_decklink_format_changes_total`, `mxl_decklink_reconnect_total`, `mxl_decklink_flow_reopens_total` (output: flows re-created by their writer whose reader was re-opened, §2.4), `mxl_grains_committed_total`, `mxl_grains_written_bytes_total` (inputs: per MXL grain, so two per frame for an interlaced mode, one per frame for a progressive mode; `mxl_decklink_frames_total` counts frames in both cases)
-- Gauges: `mxl_decklink_channel_state`, `mxl_decklink_signal_lock` (0/1), `mxl_ptp_locked` (IP cards), `mxl_ringbuffer_headindex`, `mxl_ringbuffer_reader_lag_grains`, `mxl_buffered_video_frames`, `mxl_buffered_audio_samples`, `mxl_flow_writer_active`, `mxl_active_video_flow_id` (info label); `mxl_decklink_read_offset_grains` (outputs: `CHx_READ_OFFSET_GRAINS` in effect after the cap, §2.4); `mxl_decklink_key_signal_lock` (fill+key inputs, 0/1, §3.3)
+- Gauges: `mxl_decklink_channel_state`, `mxl_decklink_signal_lock` (0/1), `mxl_ptp_locked` (IP cards), `mxl_ringbuffer_headindex`, `mxl_ringbuffer_reader_lag_grains`, `mxl_buffered_video_frames`, `mxl_buffered_audio_samples`, `mxl_flow_writer_active`, `mxl_active_video_flow_id` (info label); `mxl_decklink_read_offset_grains` (outputs: `CHx_READ_OFFSET_GRAINS` in effect after the cap, §2.4); `mxl_decklink_key_signal_lock` (fill+key inputs, 0/1, §3.3); `mxl_decklink_av_delay_ms{channel,essence}` (A/V delay in effect, ms, §3.11)
 - Histograms: `mxl_flow_grain_commit_latency_seconds` (buckets 100 µs … 100 ms), `mxl_callback_duration_seconds`
 
 ### 7.4 Logging
@@ -516,6 +531,8 @@ The web interface implements **no authentication** — like the health and metri
 | `/api/domains` | GET | Scan `MXL_DOMAIN_SCAN_PATH` for domains (§7.6) |
 | `/api/domains` | POST | Create a domain (§7.6) |
 | `/api/flows?domain=…` | GET | List flows of a domain with descriptor + liveness |
+| `/api/v1/av` | GET | A/V sync delays of every channel (§3.11; always served) |
+| `/api/v1/av/{id}` | GET, PUT | One channel's A/V delays; `PUT` applies them live (§3.11) |
 
 ### 7.6 MXL Domain and Flow Discovery
 

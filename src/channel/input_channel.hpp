@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "channel/avdelay.hpp"
 #include "channel/fillkey_pairer.hpp"
 #include "channel/state.hpp"
 #include "config/config.hpp"
@@ -32,7 +33,8 @@ namespace mxldl::channel
         /// `keySubDevice`: the sub-device of the key for a fill+key channel
         /// (§3.3), else nullptr.
         InputChannel(config::Config const& globalCfg, config::ChannelConfig const& chCfg, dl::ISubDevice& subDevice, mxlbridge::Domain& domain,
-            ops::Registry& metrics, std::string cardIdLabel, dl::ISubDevice* keySubDevice = nullptr);
+            ops::Registry& metrics, std::string cardIdLabel, dl::ISubDevice* keySubDevice = nullptr,
+            std::shared_ptr<AvDelayControl> av = nullptr);
         ~InputChannel();
 
         InputChannel(InputChannel const&) = delete;
@@ -90,6 +92,11 @@ namespace mxldl::channel
         /// or the key capture thread, which holds _writerMutex shared.
         void composeFillKey(FillKeyPairer::Fill const& fill, FillKeyPairer::Key const* key);
 
+        /// A/V sync (§3.11): applies a new request or capacity (capture
+        /// thread, _writerMutex shared). Moves the audio index by exactly the
+        /// change, so the resync check does not fire.
+        void applyAvDelay();
+
         void createWriters(config::VideoMode const& mode, util::Uuid const& videoId, std::vector<util::Uuid> const& audioIds,
             std::optional<util::Uuid> const& ancId);
         void destroyWriters();
@@ -129,6 +136,17 @@ namespace mxldl::channel
         std::uint64_t _keyRetryAtNs = 0;
         util::HardwareClockCalibrator _hwCalibrator;
         std::atomic<bool> _useHardwareTimestamps{false};
+
+        // A/V sync (§3.11): the delays in effect (capture thread).
+        std::shared_ptr<AvDelayControl> _av;
+        std::uint64_t _avGeneration = 0;
+        AvApplied _avApplied;
+        /// One past the last video grain written (0 = none since the writers
+        /// were created): after the video delay shrank, frames whose grains
+        /// are not past it are passed over (MXL writes forward only).
+        std::uint64_t _videoGrainEnd = 0;
+        ops::Gauge* _avVideoGauge = nullptr;
+        ops::Gauge* _avAudioGauge = nullptr;
 
         // Audio index continuity (§3.4).
         std::uint64_t _nextAudioEndIndex = 0;

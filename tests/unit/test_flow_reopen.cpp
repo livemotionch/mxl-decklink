@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <variant>
 #include <vector>
 
 #include <unistd.h>
@@ -1715,4 +1716,73 @@ TEST_CASE("an output at 59.94 and 29.97 frames/s plays its audio: blocks on the 
         audio.reset();
         video.reset();
     }
+}
+
+TEST_CASE("A/V sync delays on an output: video and audio read later, changed live without a restart")
+{
+    // 720p50: a frame and an audio block are 20 ms. In sync, audio block -
+    // video grain is -preroll (the audio trails the video by the preroll).
+    Rig rig("avdelay");
+    rig.withAudio();
+    auto video = std::make_unique<VideoSource>(*rig.domain, rig.video, kGen1);
+    auto audio = std::make_unique<AudioSource>(*rig.domain, rig.audio, kStamped);
+    std::this_thread::sleep_for(300ms);
+
+    // Video 40 ms: 2 frames, no excess for the audio.
+    auto av = std::make_shared<channel::AvDelayControl>(channel::AvDelayMs{40.0, 0.0});
+    channel::OutputChannel out(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test", av);
+    out.start();
+    REQUIRE(waitUntil([&] { return out.status().state.load() == channel::State::Healthy; }, 3s));
+    REQUIRE(waitUntil([&] { return rig.played->pairCount() >= 20; }, 2s));
+    auto const preroll = static_cast<std::int64_t>(rig.ch.outputPrerollGrains);
+    {
+        auto const v = av->view();
+        CHECK(v.state == "ok");
+        CHECK(v.applied.videoFrames == 2);
+        CHECK(v.applied.audioSamples == 0);
+        CHECK(av->capacity().known);
+    }
+    // The video reads 2 grains further back: audio - video is 2 more.
+    std::this_thread::sleep_for(300ms);
+    CHECK(rig.played->avOffset(rig.played->pairCount() - 15) == -preroll + 2);
+    auto avLabels = [&](char const* essence) {
+        auto l = rig.labels();
+        l.emplace_back("channel", "ch0");
+        l.emplace_back("essence", essence);
+        return l;
+    };
+    CHECK(rig.metrics.gauge("mxl_decklink_av_delay_ms", "", avLabels("video")).value() == 40.0);
+    CHECK(rig.metrics.gauge("mxl_decklink_av_delay_ms", "", avLabels("audio")).value() == 0.0);
+
+    // Audio 40 ms as well: both read 40 ms later, in sync again.
+    av->request({40.0, 40.0});
+    REQUIRE(waitUntil([&] { return av->view().state == "ok"; }, 1s));
+    std::this_thread::sleep_for(400ms);
+    CHECK(rig.played->avOffset(rig.played->pairCount() - 15) == -preroll);
+    CHECK(rig.metrics.gauge("mxl_decklink_av_delay_ms", "", avLabels("audio")).value() == 40.0);
+
+    // Back to none: the video skips 2 grains once and plays on.
+    av->request({0.0, 0.0});
+    REQUIRE(waitUntil([&] { return av->view().state == "ok"; }, 1s));
+    std::this_thread::sleep_for(300ms);
+    auto const from = rig.played->grainCount();
+    auto const grains = out.status().grainsCommitted.load();
+    std::this_thread::sleep_for(500ms);
+    CHECK(rig.played->largestGrainStep(from) == 1);
+    CHECK(out.status().grainsCommitted.load() - grains >= 20);
+    CHECK(rig.played->avOffset(rig.played->pairCount() - 15) == -preroll);
+
+    // What the 200 ms history (10 grains) holds behind preroll 3: 4 frames.
+    auto const cap = av->capacity();
+    CHECK(std::holds_alternative<channel::AvApplied>(channel::fitAvDelay({80.0, 0.0}, cap)));
+    auto const tooDeep = channel::fitAvDelay({100.0, 0.0}, cap);
+    REQUIRE(std::holds_alternative<std::string>(tooDeep));
+    CHECK(std::get<std::string>(tooDeep).find("history") != std::string::npos);
+    CHECK(std::holds_alternative<std::string>(channel::fitAvDelay({0.0, 500.0}, cap)));
+
+    CHECK(rig.reconnects() == 0.0); // never restarted
+    CHECK(out.status().state.load() == channel::State::Healthy);
+    out.stop();
+    audio.reset();
+    video.reset();
 }

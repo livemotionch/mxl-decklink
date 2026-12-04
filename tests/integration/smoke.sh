@@ -58,6 +58,7 @@ common_env() {
         CH0_AF0_MAP=0,1 \
         CH0_MXL_ANC_FLOW_ID=db3bd465-2772-484f-8fac-830b0471258b \
         CH0_LABEL=smoke-in \
+        CH0_AV_AUDIO_DELAY_MS=20 \
         CH1_DIRECTION=output \
         CH1_SUBDEVICE_INDEX=0 \
         CH1_VIDEO_MODE=HD720p50 \
@@ -202,6 +203,61 @@ EOF
 
 say "test 2b: a silent client and a client that never reads do not stall /livez and /metrics"
 python3 "$(dirname "$0")/slow_client.py" "$WEB_PORT" 10 / || fail "slow or silent client stalled the web server"
+
+say "test 2c: A/V sync delays: start value from env, GET/PUT /api/v1/av applied live without a restart"
+avcall() { # method path [body] → "<status> <body>"
+    local out
+    out=$(curl -s --max-time 5 -X "$1" -w '\n%{http_code}' "http://127.0.0.1:$WEB_PORT$2" ${3:+-d "$3"})
+    echo "$(echo "$out" | tail -n1) $(echo "$out" | sed '$d')"
+}
+starts_before=$(grep -c '"output_channel_started"' "$LOG" || true)
+av=$(avcall GET /api/v1/av)
+python3 - "$av" <<'PY' || fail "GET /api/v1/av: $av"
+import json, sys
+status, body = sys.argv[1].split(" ", 1)
+assert status == "200", status
+doc = json.loads(body)
+assert doc["version"] == 1
+ch = {c["id"]: c for c in doc["channels"]}
+i, o = ch["smoke-in"], ch["smoke-out"]
+assert i["direction"] == "input" and o["direction"] == "output"
+assert i["audio_delay_ms"] == 20 and i["video_delay_ms"] == 0, i
+assert i["state"] == "ok" and i["error"] is None, i
+assert i["applied"] == {"video_frames": 0, "audio_samples": 960, "video_ms": 0, "audio_ms": 20}, i
+assert o["applied"]["video_frames"] == 0 and o["state"] == "ok", o
+PY
+av=$(avcall PUT /api/v1/av/smoke-out '{"video_delay_ms": 30, "audio_delay_ms": 0}')
+python3 - "$av" <<'PY' || fail "PUT /api/v1/av/smoke-out: $av"
+import json, sys
+status, body = sys.argv[1].split(" ", 1)
+assert status == "200", status
+e = json.loads(body)
+assert e["id"] == "smoke-out" and e["video_delay_ms"] == 30
+# 50p: 30 ms → 2 frames (40 ms), the 10 ms excess on the audio.
+assert e["applied"] == {"video_frames": 2, "audio_samples": 480, "video_ms": 40, "audio_ms": 10}, e
+assert e["state"] == "ok", e
+PY
+av=$(avcall PUT /api/v1/av/1 '{"audio_delay_ms": 10}') # by index; the video delay is kept
+python3 - "$av" <<'PY' || fail "PUT /api/v1/av/1: $av"
+import json, sys
+status, body = sys.argv[1].split(" ", 1)
+assert status == "200", status
+e = json.loads(body)
+assert e["id"] == "smoke-out" and e["video_delay_ms"] == 30 and e["audio_delay_ms"] == 10, e
+assert e["applied"]["audio_samples"] == 960, e
+PY
+[[ $(avcall PUT /api/v1/av/smoke-in '{"video_delay_ms": 500}') == 422* ]] || fail "a delay deeper than the ring was not rejected with 422"
+[[ $(avcall PUT /api/v1/av/smoke-in '{"video_delay_ms": 1001}') == 422* ]] || fail "a delay above 1000 ms was not rejected with 422"
+[[ $(avcall PUT /api/v1/av/smoke-in 'nope') == 422* ]] || fail "an invalid body was not rejected with 422"
+[[ $(avcall PUT /api/v1/av/no-such-channel '{"video_delay_ms": 0}') == 404* ]] || fail "an unknown channel did not give 404"
+[[ $(avcall GET /api/v1/av/smoke%2Din) == 200* ]] || fail "GET /api/v1/av/{id} with a URL-encoded id"
+sleep 1
+metrics=$(curl -s --max-time 3 "http://127.0.0.1:$WEB_PORT/metrics")
+echo "$metrics" | grep -E '^mxl_decklink_av_delay_ms[{].*channel="smoke-out".*essence="video"' | grep -Eq ' 40(\.0+)?$' || fail "av_delay_ms gauge (video) of the output"
+echo "$metrics" | grep -E '^mxl_decklink_av_delay_ms[{].*channel="smoke-in".*essence="audio"' | grep -Eq ' 20(\.0+)?$' || fail "av_delay_ms gauge (audio) of the input"
+starts_after=$(grep -c '"output_channel_started"' "$LOG" || true)
+[[ "$starts_after" == "$starts_before" ]] || fail "the output restarted for a delay change ($starts_before → $starts_after starts)"
+grep -q '"av_delay_applied"' "$LOG" || fail "no av_delay_applied log line"
 
 say "test 3: graceful shutdown exits 143 within the grace period"
 kill -TERM "$PID"

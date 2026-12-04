@@ -48,6 +48,34 @@ namespace mxldl::config
             }
         }
 
+        /// A delay in ms (A/V sync, §3.11): a number from 0 to 1000.
+        double parseDelayMs(std::string const& name, std::string const& value)
+        {
+            double v = 0.0;
+            try
+            {
+                std::size_t consumed = 0;
+                v = std::stod(value, &consumed);
+                if (consumed != value.size())
+                {
+                    fail(name + ": not a number: '" + value + "'");
+                }
+            }
+            catch (ConfigError const&)
+            {
+                throw;
+            }
+            catch (...)
+            {
+                fail(name + ": not a number: '" + value + "'");
+            }
+            if (!(v >= 0.0 && v <= 1000.0))
+            {
+                fail(name + ": value " + value + " out of range [0, 1000] (ms)");
+            }
+            return v;
+        }
+
         bool parseBool(std::string const& name, std::string const& value)
         {
             if (value == "true" || value == "1" || value == "yes" || value == "on")
@@ -521,6 +549,14 @@ namespace mxldl::config
             if (auto const v = env.get(key("READ_OFFSET_GRAINS")))
             {
                 ch.readOffsetGrains = parseInt(key("READ_OFFSET_GRAINS"), *v, 0, 64);
+            }
+            if (auto const v = env.get(key("AV_VIDEO_DELAY_MS")); v && !v->empty())
+            {
+                ch.avVideoDelayMs = parseDelayMs(key("AV_VIDEO_DELAY_MS"), *v);
+            }
+            if (auto const v = env.get(key("AV_AUDIO_DELAY_MS")); v && !v->empty())
+            {
+                ch.avAudioDelayMs = parseDelayMs(key("AV_AUDIO_DELAY_MS"), *v);
             }
             if (auto const v = env.get(key("LABEL")))
             {
