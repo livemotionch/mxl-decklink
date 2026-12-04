@@ -2,8 +2,9 @@
 # Fill+key smoke test (SPECIFICATION.md §3.3): the full binary with the mock
 # DeckLink backend, sub-device 1 sending a key (MOCK_KEY_SUBDEVICES), against a
 # real MXL domain in tmpfs. Checks the configuration errors, the video/v210a
-# flow and its key plane, the key status and metrics, a lost key, and turning
-# a plain input into fill+key with PUT /api/config.
+# flow and its key plane, the premultiplied tag (or a straightened fill), the
+# key status and metrics, a lost key, and turning a plain input into fill+key
+# with PUT /api/config.
 #
 # Usage: tests/integration/fillkey-smoke.sh [path-to-mxl-decklink]
 set -u -o pipefail
@@ -99,18 +100,28 @@ print(ch.get('$1'))
 }
 
 # Checks the newest committed grain of the video flow in the domain: a
-# v210a grain of 1280x720, its key plane, and the fill where the key is
-# transparent. $1: "pattern" (the mock key) or "transparent" (no key); $2:
-# the flow id (default the configured one).
+# v210a grain of 1280x720, its key plane, the fill where the key is
+# transparent, and the alpha tag of the flow definition. $1: "pattern" (the
+# mock key) or "transparent" (no key); $2: "premultiplied" (tagged, the fill
+# as it comes: the mock's bars, which are not shaped; black without a key) or
+# "straight" (no tag, the fill un-premultiplied: black where transparent) or
+# "straight-copy" (no tag, the fill as it comes);
+# $3: the flow id (default the configured one).
 check_grain() {
-    python3 - "$DOMAIN" "${2:-$VIDEO_ID}" "$1" <<'EOF'
+    python3 - "$DOMAIN" "${3:-$VIDEO_ID}" "$1" "$2" <<'EOF'
 import glob, json, os, struct, sys
 
-domain, flow, expect = sys.argv[1], sys.argv[2], sys.argv[3]
+domain, flow, expect, alpha = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 fdir = os.path.join(domain, flow + ".mxl-flow")
-media = json.load(open(os.path.join(fdir, "flow_def.json")))["media_type"]
+flow_def = json.load(open(os.path.join(fdir, "flow_def.json")))
+media = flow_def["media_type"]
 if media != "video/v210a":
     sys.exit(f"media_type {media}")
+tag = flow_def.get("tags", {}).get("urn:x-livemotion:alpha")
+if alpha == "premultiplied" and tag != ["premultiplied"]:
+    sys.exit(f"alpha tag {tag}, want ['premultiplied']")
+if alpha in ("straight", "straight-copy") and tag is not None:
+    sys.exit(f"alpha tag {tag}, want none")
 
 # MXL grain file: 8 KiB header (mxlGrainInfo: version, size, index u64,
 # flags u32, grainSize u32, ...), then the payload.
@@ -156,11 +167,15 @@ if expect == "pattern":
     want = {940: 320 * 180, 502: 1280 * 90, 64: w * h - 320 * 180 - 1280 * 90}
     if counts != want:
         sys.exit(f"key plane {counts}, want {want}")
-    if not_black:
-        sys.exit(f"{not_black} transparent pixels are not black (premultiplied fill)")
+    if alpha == "straight" and not_black:
+        sys.exit(f"{not_black} transparent pixels are not black (straightened fill)")
+    if alpha in ("premultiplied", "straight-copy") and not not_black:
+        sys.exit("transparent pixels are black: the fill was not passed through")
 else:
     if counts != {64: w * h}:
         sys.exit(f"key plane {counts}, want all 64")
+    if alpha == "premultiplied" and not_black:
+        sys.exit(f"{not_black} pixels of a premultiplied fill without key are not black")
 print(f"grain {best[0]}: key plane {sorted(counts.items())}")
 EOF
 }
@@ -180,7 +195,7 @@ rc=$?
 [[ $rc == 78 ]] || fail "key sub-device on an output: exit $rc, want 78"
 
 # ---------------------------------------------------------------------------
-say "test 2: fill+key input writes one v210a flow with the key plane"
+say "test 2: fill+key input writes one v210a flow with the key plane, premultiplied fill passed through and tagged"
 DOMAIN=$(mktemp -d /dev/shm/mxl-fillkey.XXXXXX)
 base_env "${channel_env[@]}" CH0_KEY_SUBDEVICE_INDEX=1 CH0_KEY_PREMULTIPLIED=true "$BIN" >"$LOG" 2>&1 &
 PID=$!
@@ -204,7 +219,8 @@ delta=$((grains2 - grains1))
 # a skipped key frame is a fill without key, so allow a few.
 (( (missing2 - missing1) * 10 <= delta )) || fail "fills without key in the steady state: $missing1 -> $missing2 ($delta grains)"
 say "grains $grains1 -> $grains2, fills without key $missing1 -> $missing2"
-out=$(check_grain pattern) && say "$out" || fail "key plane: $out"
+out=$(check_grain pattern premultiplied) && say "$out" || fail "key plane: $out"
+[[ "$(statusz_field flow_alpha)" == "premultiplied" ]] || fail "flow_alpha: $(statusz_field flow_alpha)"
 [[ -d "$DOMAIN/$AUDIO_ID.mxl-flow" ]] || fail "the fill's audio flow is missing"
 metrics=$(curl -s --max-time 3 "http://127.0.0.1:$WEB_PORT/metrics")
 echo "$metrics" | grep -q 'mxl_decklink_key_signal_lock{.*channel_label="cg".*} 1' || fail "mxl_decklink_key_signal_lock is not 1"
@@ -214,8 +230,33 @@ echo "$api" | python3 -c "
 import json, sys
 c = json.load(sys.stdin)['channels'][0]
 assert c['key_subdevice_index'] == 1 and c['key_signal_locked'] is True and c['key_premultiplied'] is True, c
+assert c['key_straighten'] is False and c['flow_alpha'] == 'premultiplied', c
 " || fail "/api/status key fields"
 grep -q '"event":"key_capture_started"' "$LOG" || fail "no key_capture_started log"
+stop_bin
+rm -rf "$DOMAIN"
+
+# ---------------------------------------------------------------------------
+say "test 2b: CHx_KEY_STRAIGHTEN un-premultiplies the fill into a straight flow (no tag)"
+DOMAIN=$(mktemp -d /dev/shm/mxl-fillkey.XXXXXX)
+base_env "${channel_env[@]}" CH0_KEY_SUBDEVICE_INDEX=1 CH0_KEY_STRAIGHTEN=true "$BIN" >"$LOG" 2>&1 &
+PID=$!
+wait_for_readyz 30 || fail "/readyz did not reach 200"
+sleep 2
+out=$(check_grain pattern straight) && say "$out" || fail "straightened: $out"
+[[ "$(statusz_field flow_alpha)" == "straight" ]] || fail "flow_alpha: $(statusz_field flow_alpha)"
+stop_bin
+rm -rf "$DOMAIN"
+
+# ---------------------------------------------------------------------------
+say "test 2c: CHx_KEY_PREMULTIPLIED=false: a straight fill passed through (no tag)"
+DOMAIN=$(mktemp -d /dev/shm/mxl-fillkey.XXXXXX)
+base_env "${channel_env[@]}" CH0_KEY_SUBDEVICE_INDEX=1 CH0_KEY_PREMULTIPLIED=false "$BIN" >"$LOG" 2>&1 &
+PID=$!
+wait_for_readyz 30 || fail "/readyz did not reach 200"
+sleep 2
+out=$(check_grain pattern straight-copy) && say "$out" || fail "straight fill: $out"
+[[ "$(statusz_field flow_alpha)" == "straight" ]] || fail "flow_alpha: $(statusz_field flow_alpha)"
 stop_bin
 rm -rf "$DOMAIN"
 
@@ -232,7 +273,7 @@ sleep 3
 [[ "$(statusz_field key_signal_locked)" == "False" ]] || fail "key_signal_locked: $(statusz_field key_signal_locked)"
 missing=$(statusz_field key_missing)
 (( missing >= 50 )) || fail "key_missing: $missing, want >= 50"
-out=$(check_grain transparent) && say "$out" || fail "key plane without key: $out"
+out=$(check_grain transparent premultiplied) && say "$out" || fail "key plane without key: $out"
 curl -s --max-time 3 "http://127.0.0.1:$WEB_PORT/metrics" | grep -q 'mxl_decklink_key_signal_lock{.*channel_label="cg".*} 0' ||
     fail "mxl_decklink_key_signal_lock is not 0"
 stop_bin
@@ -258,11 +299,11 @@ code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X PUT "http://127.0.
 [[ "$code" == "200" ]] || fail "PUT fill+key: HTTP $code"
 # The flow is re-created as v210a (another writer, same id): wait for its grains.
 deadline=$(( $(date +%s) + 15 ))
-until [[ "$(statusz_field key_signal_locked)" == "True" ]] && check_grain pattern >/dev/null 2>&1; do
+until [[ "$(statusz_field key_signal_locked)" == "True" ]] && check_grain pattern premultiplied >/dev/null 2>&1; do
     (( $(date +%s) < deadline )) || break
     sleep 0.5
 done
-out=$(check_grain pattern) && say "after PUT: $out" || fail "after PUT: $out"
+out=$(check_grain pattern premultiplied) && say "after PUT: $out" || fail "after PUT: $out"
 # Unset gives the plain v210 input back.
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X PUT "http://127.0.0.1:$WEB_PORT/api/config" \
     -d '{"unset":["CH0_KEY_SUBDEVICE_INDEX"]}')
@@ -298,7 +339,7 @@ if [[ -z "$new_flow" ]]; then
 else
     sleep 2
     [[ "$(statusz_field key_signal_locked)" == "True" ]] || fail "key not locked after the format change"
-    out=$(check_grain pattern "$new_flow") && say "after the format change: $out" || fail "after the format change: $out"
+    out=$(check_grain pattern premultiplied "$new_flow") && say "after the format change: $out" || fail "after the format change: $out"
 fi
 stop_bin
 

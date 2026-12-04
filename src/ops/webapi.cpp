@@ -298,11 +298,13 @@ namespace mxldl::ops
             if (v.cfg.isFillKey())
             {
                 out << ",\"key_subdevice_index\":" << *v.cfg.keySubdeviceIndex << ",\"key_signal_locked\":" << (v.keySignalLocked ? "true" : "false")
-                    << ",\"key_premultiplied\":" << (v.cfg.keyPremultiplied ? "true" : "false") << ",\"key_missing\":" << v.keyMissing;
+                    << ",\"key_premultiplied\":" << (v.cfg.keyPremultiplied ? "true" : "false")
+                    << ",\"key_straighten\":" << (v.cfg.keyStraighten ? "true" : "false")
+                    << ",\"flow_alpha\":" << (v.cfg.isPremultipliedFlow() ? "\"premultiplied\"" : "\"straight\"") << ",\"key_missing\":" << v.keyMissing;
             }
             else
             {
-                out << ",\"key_subdevice_index\":null,\"key_signal_locked\":null,\"key_premultiplied\":null,\"key_missing\":null";
+                out << ",\"key_subdevice_index\":null,\"key_signal_locked\":null,\"key_premultiplied\":null,\"key_straighten\":null,\"flow_alpha\":null,\"key_missing\":null";
             }
             appendAudioJson(out, v, &flowById);
             out << "}";

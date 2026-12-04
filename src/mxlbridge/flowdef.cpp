@@ -13,14 +13,19 @@ namespace mxldl::mxlbridge
         }
 
         std::string commonHead(util::Uuid const& id, std::string const& format, std::string const& label, std::string const& description,
-            std::string const& groupHint)
+            std::string const& groupHint, bool premultipliedAlpha = false)
         {
             std::string out;
             out += "\"id\":\"" + id.toString() + "\",";
             out += "\"format\":\"" + format + "\",";
             out += "\"label\":\"" + esc(label) + "\",";
             out += "\"description\":\"" + esc(description) + "\",";
-            out += "\"tags\":{\"urn:x-nmos:tag:grouphint/v1.0\":[\"" + esc(groupHint) + "\"]},";
+            out += "\"tags\":{\"urn:x-nmos:tag:grouphint/v1.0\":[\"" + esc(groupHint) + "\"]";
+            if (premultipliedAlpha)
+            {
+                out += std::string(",\"") + kAlphaTag + "\":[\"" + kAlphaPremultiplied + "\"]";
+            }
+            out += "},";
             out += "\"parents\":[],";
             return out;
         }
@@ -43,7 +48,7 @@ namespace mxldl::mxlbridge
     std::string buildVideoFlowDef(VideoFlowParams const& p)
     {
         std::string out = "{";
-        out += commonHead(p.id, "urn:x-nmos:format:video", p.label, p.description, p.groupHint);
+        out += commonHead(p.id, "urn:x-nmos:format:video", p.label, p.description, p.groupHint, p.withAlpha && p.premultipliedAlpha);
         out += idFields(p.sourceId, p.deviceId);
         out += "\"media_type\":\"";
         out += p.withAlpha ? "video/v210a" : "video/v210";

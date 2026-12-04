@@ -26,6 +26,10 @@ namespace mxldl::mxlbridge
         bool interlaced = false;
         bool bottomFieldFirst = false; // interlaced_bff instead of interlaced_tff
         bool withAlpha = false; // video/v210a
+        /// v210a whose fill is premultiplied by its alpha: the flow gets the
+        /// tag urn:x-livemotion:alpha = ["premultiplied"]. Without the tag a
+        /// v210a flow is straight (MXL).
+        bool premultipliedAlpha = false;
     };
 
     struct AudioFlowParams
@@ -52,6 +56,10 @@ namespace mxldl::mxlbridge
         std::int64_t rateNumerator = 0;
         std::int64_t rateDenominator = 1;
     };
+
+    /// The tag that marks a v210a flow with premultiplied fill (§3.3).
+    inline constexpr char const* kAlphaTag = "urn:x-livemotion:alpha";
+    inline constexpr char const* kAlphaPremultiplied = "premultiplied";
 
     std::string buildVideoFlowDef(VideoFlowParams const& p);
     std::string buildAudioFlowDef(AudioFlowParams const& p);

@@ -261,6 +261,12 @@ namespace mxldl::config
                 // Accepted on every channel; used by fill+key inputs only.
                 ch.keyPremultiplied = parseBool(key("KEY_PREMULTIPLIED"), *v);
             }
+            if (auto const v = env.get(key("KEY_STRAIGHTEN")))
+            {
+                // Accepted on every channel; used by fill+key inputs with a
+                // premultiplied fill only.
+                ch.keyStraighten = parseBool(key("KEY_STRAIGHTEN"), *v);
+            }
             if (ch.direction == Direction::Input && ch.pixelFormat == PixelFormat::YUVA10 && !ch.keySubdeviceIndex)
             {
                 fail(key("PIXEL_FORMAT") + ": 10BitYUVA on an input needs " + key("KEY_SUBDEVICE_INDEX") +

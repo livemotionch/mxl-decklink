@@ -104,6 +104,7 @@ namespace mxldl::ops
                 body += ",\"key_subdevice_index\":" + std::to_string(*v.cfg.keySubdeviceIndex);
                 body += ",\"key_signal_locked\":" + std::string(v.keySignalLocked ? "true" : "false");
                 body += ",\"key_missing\":" + std::to_string(v.keyMissing);
+                body += std::string(",\"flow_alpha\":") + (v.cfg.isPremultipliedFlow() ? "\"premultiplied\"" : "\"straight\"");
             }
             body += ",\"reconnects\":" + std::to_string(v.reconnects);
             body += ",\"grains_committed\":" + std::to_string(v.grainsCommitted);

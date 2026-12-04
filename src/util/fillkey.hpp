@@ -43,6 +43,10 @@ namespace mxldl::util
     /// `key` holds keyStride(width) samples.
     void unpremultiplyV210Row(std::uint8_t const* src, std::uint16_t const* key, std::uint32_t width, std::uint8_t* dst);
 
+    /// Writes a black v210 row (64/512/512): keyStride(width) / 6 groups of
+    /// 16 bytes, which a v210 row (128-byte aligned) always holds.
+    void blackV210Row(std::uint32_t width, std::uint8_t* dst);
+
     /// One sample of the un-premultiply (the reference the row kernel
     /// follows). `a` is the key − 64, 0..876; `offset` 64 (luma) or 512
     /// (chroma).

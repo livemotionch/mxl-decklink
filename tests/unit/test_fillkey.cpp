@@ -125,6 +125,9 @@ TEST_CASE("fill+key config: CHx_KEY_SUBDEVICE_INDEX makes a v210a input, KEY_PRE
     CHECK(ch.isFillKey());
     CHECK(ch.keySubdeviceIndex == 1);
     CHECK(ch.keyPremultiplied);
+    CHECK_FALSE(ch.keyStraighten);
+    CHECK(ch.isPremultipliedFlow());
+    CHECK_FALSE(ch.unpremultipliesFill());
     CHECK(ch.pixelFormat == config::PixelFormat::YUV10);
 
     auto vars = fillKeyEnv();
@@ -133,6 +136,34 @@ TEST_CASE("fill+key config: CHx_KEY_SUBDEVICE_INDEX makes a v210a input, KEY_PRE
     auto const cfg2 = config::loadConfig(envOf(vars));
     CHECK_FALSE(cfg2.channels[0].keyPremultiplied);
     CHECK(cfg2.channels[0].isFillKey());
+    CHECK_FALSE(cfg2.channels[0].isPremultipliedFlow());
+    CHECK_FALSE(cfg2.channels[0].unpremultipliesFill());
+}
+
+TEST_CASE("fill+key config: KEY_STRAIGHTEN un-premultiplies a premultiplied fill into a straight flow")
+{
+    auto vars = fillKeyEnv();
+    vars["CH0_KEY_STRAIGHTEN"] = "true";
+    auto const cfg = config::loadConfig(envOf(vars));
+    CHECK(cfg.channels[0].keyStraighten);
+    CHECK(cfg.channels[0].unpremultipliesFill());
+    CHECK_FALSE(cfg.channels[0].isPremultipliedFlow());
+
+    // A straight fill has nothing to straighten.
+    vars["CH0_KEY_PREMULTIPLIED"] = "false";
+    auto const cfg2 = config::loadConfig(envOf(vars));
+    CHECK_FALSE(cfg2.channels[0].unpremultipliesFill());
+    CHECK_FALSE(cfg2.channels[0].isPremultipliedFlow());
+
+    // Accepted on a channel without a key; nothing is premultiplied there.
+    vars["CH0_KEY_SUBDEVICE_INDEX"] = "";
+    vars["CH0_KEY_PREMULTIPLIED"] = "true";
+    auto const cfg3 = config::loadConfig(envOf(vars));
+    CHECK_FALSE(cfg3.channels[0].isPremultipliedFlow());
+    CHECK_FALSE(cfg3.channels[0].unpremultipliesFill());
+
+    vars["CH0_KEY_STRAIGHTEN"] = "sometimes";
+    CHECK_THROWS(config::loadConfig(envOf(vars)));
 }
 
 TEST_CASE("fill+key config: an empty CHx_KEY_SUBDEVICE_INDEX is no key; KEY_PREMULTIPLIED is accepted on any channel")
@@ -397,6 +428,18 @@ TEST_CASE("key samples from the key port's luma, clamped to 64..940, and the v21
     std::vector<std::uint16_t> wideBack(1920);
     util::unpackAlpha10(widePlane.data(), 1920, wideBack.data());
     CHECK(wideBack == wide);
+}
+
+TEST_CASE("a black v210 row")
+{
+    std::vector<std::uint8_t> row(util::v210RowBytes(1280), 0xee);
+    util::blackV210Row(1280, row.data());
+    auto const comps = unpackRow(row, 1280);
+    for (std::uint32_t x = 0; x < 1280; ++x)
+    {
+        CHECK(comps[2 * x] == 512);
+        CHECK(comps[2 * x + 1] == 64);
+    }
 }
 
 TEST_CASE("un-premultiply cost per 1080p frame (one core)")
@@ -794,12 +837,33 @@ namespace
             fs::remove_all(path);
         }
 
-        config::ChannelConfig channel(bool premultiplied, char const* mode = "HD720p50") const
+        /// premultiplied: CHx_KEY_PREMULTIPLIED; straighten: CHx_KEY_STRAIGHTEN.
+        config::ChannelConfig channel(bool premultiplied, char const* mode = "HD720p50", bool straighten = false) const
         {
             auto vars = fillKeyEnv();
             vars["CH0_VIDEO_MODE"] = mode;
             vars["CH0_KEY_PREMULTIPLIED"] = premultiplied ? "true" : "false";
+            vars["CH0_KEY_STRAIGHTEN"] = straighten ? "true" : "false";
             return config::loadConfig(envOf(vars)).channels[0];
+        }
+
+        /// The MXL flow definition JSON of a flow (empty when none).
+        std::string flowDef(std::string const& flowId) const
+        {
+            std::string def(4096, '\0');
+            std::size_t size = def.size();
+            auto status = ::mxlGetFlowDef(domain->instance(), flowId.c_str(), def.data(), &size);
+            if (status == MXL_ERR_INVALID_ARG && size > def.size())
+            {
+                def.assign(size, '\0');
+                status = ::mxlGetFlowDef(domain->instance(), flowId.c_str(), def.data(), &size);
+            }
+            if (status != MXL_STATUS_OK)
+            {
+                return {};
+            }
+            def.resize(std::strlen(def.c_str()));
+            return def;
         }
     };
 
@@ -808,6 +872,7 @@ namespace
         std::map<std::uint16_t, std::size_t> alphaValues;
         std::size_t transparentNotBlack = 0; // alpha 64, fill not 64/512/512
         std::size_t opaqueDifferent = 0; // alpha 940, fill luma differs from the bars
+        std::size_t notBlack = 0; // any alpha, fill not 64/512/512
     };
 
     PlaneStats inspect(FlowGrain const& g, std::uint32_t width, std::uint32_t height)
@@ -826,7 +891,12 @@ namespace
             for (std::uint32_t x = 0; x < width; ++x)
             {
                 ++s.alphaValues[alpha[x]];
-                if (alpha[x] == 64 && (comps[2 * x + 1] != 64 || comps[2 * x] != 512))
+                bool const black = comps[2 * x + 1] == 64 && comps[2 * x] == 512;
+                if (!black)
+                {
+                    ++s.notBlack;
+                }
+                if (alpha[x] == 64 && !black)
                 {
                     ++s.transparentNotBlack;
                 }
@@ -836,10 +906,10 @@ namespace
     }
 }
 
-TEST_CASE("fill+key channel on the mock card: one v210a flow, key in the alpha plane, transparent un-premultiplied to black")
+TEST_CASE("fill+key channel on the mock card, KEY_STRAIGHTEN: one v210a flow, key in the alpha plane, transparent un-premultiplied to black")
 {
     MockRig rig("pair", {{"MOCK_KEY_SUBDEVICES", "1"}});
-    auto const ch = rig.channel(true);
+    auto const ch = rig.channel(true, "HD720p50", true);
     channel::InputChannel in(rig.global, ch, rig.card->subDevice(0), *rig.domain, rig.metrics, "test", &rig.card->subDevice(1));
     in.start();
 
@@ -869,12 +939,72 @@ TEST_CASE("fill+key channel on the mock card: one v210a flow, key in the alpha p
     CHECK(s.alphaValues[502] == 1280U * 90U);
     CHECK(s.alphaValues[64] == 1280U * 720U - 320U * 180U - 1280U * 90U);
     CHECK(s.transparentNotBlack == 0);
+    // Straight: no alpha tag.
+    auto const def = rig.flowDef(ch.videoFlowId.toString());
+    CHECK(def.find("video/v210a") != std::string::npos);
+    CHECK(def.find("urn:x-livemotion:alpha") == std::string::npos);
 
     // Steady state: every fill finds its key (a few may miss when the mock
     // skips a frame on a loaded machine).
     auto const grainsBefore = in.status().grainsCommitted.load();
     std::this_thread::sleep_for(1000ms);
     CHECK((in.status().keyMissing.load() - missingBefore) * 10 <= in.status().grainsCommitted.load() - grainsBefore);
+    in.stop();
+}
+
+TEST_CASE("fill+key channel on the mock card, premultiplied (the default): the fill as it comes, the flow tagged premultiplied")
+{
+    MockRig rig("premul", {{"MOCK_KEY_SUBDEVICES", "1"}});
+    auto const ch = rig.channel(true);
+    channel::InputChannel in(rig.global, ch, rig.card->subDevice(0), *rig.domain, rig.metrics, "test", &rig.card->subDevice(1));
+    in.start();
+    auto const until = std::chrono::steady_clock::now() + 3s;
+    while (std::chrono::steady_clock::now() < until && in.status().grainsCommitted.load() < 20)
+    {
+        std::this_thread::sleep_for(20ms);
+    }
+    REQUIRE(in.status().grainsCommitted.load() >= 20);
+    CHECK(in.status().keySignalLocked.load());
+
+    auto const def = rig.flowDef(ch.videoFlowId.toString());
+    CHECK(def.find("video/v210a") != std::string::npos);
+    CHECK(def.find("\"urn:x-livemotion:alpha\":[\"premultiplied\"]") != std::string::npos);
+
+    auto const grain = newestGrain(*rig.domain, ch.videoFlowId.toString());
+    REQUIRE_FALSE(grain.bytes.empty());
+    auto s = inspect(grain, 1280, 720);
+    CHECK(s.alphaValues[940] == 320U * 180U);
+    CHECK(s.alphaValues[502] == 1280U * 90U);
+    // No division: the mock's fill (the bars, not shaped) goes through, so
+    // transparent pixels keep it.
+    CHECK(s.transparentNotBlack > 0);
+    std::size_t const fillRow = util::v210RowBytes(1280);
+    std::vector<std::uint8_t> const row0(grain.bytes.begin(), grain.bytes.begin() + static_cast<std::ptrdiff_t>(fillRow));
+    auto const comps = unpackRow(row0, 1280);
+    CHECK(comps[1] != 64); // the bars' first luma, not black
+    in.stop();
+}
+
+TEST_CASE("fill+key channel on the mock card, premultiplied: key without signal → black fill and a transparent key")
+{
+    MockRig rig("premul-loss", {{"MOCK_KEY_SUBDEVICES", "1"}, {"MOCK_KEY_LOSS_AFTER_FRAMES", "10"}, {"MOCK_KEY_LOSS_DURATION_FRAMES", "100000"}});
+    auto const ch = rig.channel(true);
+    channel::InputChannel in(rig.global, ch, rig.card->subDevice(0), *rig.domain, rig.metrics, "test", &rig.card->subDevice(1));
+    in.start();
+    auto const until = std::chrono::steady_clock::now() + 3s;
+    while (std::chrono::steady_clock::now() < until && in.status().keyMissing.load() < 20)
+    {
+        std::this_thread::sleep_for(20ms);
+    }
+    CHECK(in.status().keyMissing.load() >= 20);
+    auto const grain = newestGrain(*rig.domain, ch.videoFlowId.toString());
+    REQUIRE_FALSE(grain.bytes.empty());
+    auto s = inspect(grain, 1280, 720);
+    CHECK(s.alphaValues.size() == 1);
+    CHECK(s.alphaValues[64] == 1280U * 720U);
+    // A premultiplied fill over a transparent key would add to what is
+    // behind it: it is written black.
+    CHECK(s.notBlack == 0);
     in.stop();
 }
 
@@ -907,7 +1037,7 @@ TEST_CASE("fill+key channel on the mock card: key without signal → transparent
 TEST_CASE("fill+key channel on the mock card, interlaced: both planes of each field grain")
 {
     MockRig rig("pal", {{"MOCK_KEY_SUBDEVICES", "1"}});
-    auto const ch = rig.channel(true, "PAL");
+    auto const ch = rig.channel(true, "PAL", true);
     channel::InputChannel in(rig.global, ch, rig.card->subDevice(0), *rig.domain, rig.metrics, "test", &rig.card->subDevice(1));
     in.start();
     auto const until = std::chrono::steady_clock::now() + 3s;

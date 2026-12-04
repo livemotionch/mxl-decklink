@@ -119,6 +119,19 @@ namespace mxldl::util
         }
     }
 
+    void blackV210Row(std::uint32_t width, std::uint8_t* dst)
+    {
+        std::uint32_t const groups = keyStride(width) / 6U;
+        for (std::uint32_t g = 0; g < groups; ++g)
+        {
+            std::uint8_t* d = dst + static_cast<std::size_t>(g) * 16U;
+            store32(d, kBlack0);
+            store32(d + 4, kBlack1);
+            store32(d + 8, kBlack0);
+            store32(d + 12, kBlack1);
+        }
+    }
+
     void unpremultiplyV210Row(std::uint8_t const* src, std::uint16_t const* key, std::uint32_t width, std::uint8_t* dst)
     {
         std::uint32_t const groups = keyStride(width) / 6U;

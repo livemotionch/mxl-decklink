@@ -34,6 +34,18 @@ TEST_CASE("video flow definition JSON carries the MXL v1.0 required fields")
     auto const jsonA = buildVideoFlowDef(p);
     CHECK(jsonA.find("\"media_type\":\"video/v210a\"") != std::string::npos);
     CHECK(jsonA.find("{\"name\":\"A\"") != std::string::npos);
+    // Straight (the default): no alpha tag; its absence means straight.
+    CHECK(jsonA.find("urn:x-livemotion:alpha") == std::string::npos);
+
+    p.premultipliedAlpha = true;
+    auto const jsonP = buildVideoFlowDef(p);
+    CHECK(jsonP.find("\"tags\":{\"urn:x-nmos:tag:grouphint/v1.0\":[\"studio-a-cam-1:Video\"],\"urn:x-livemotion:alpha\":[\"premultiplied\"]}") !=
+          std::string::npos);
+    // Only a flow with alpha carries it.
+    p.withAlpha = false;
+    CHECK(buildVideoFlowDef(p).find("urn:x-livemotion:alpha") == std::string::npos);
+    p.withAlpha = true;
+    p.premultipliedAlpha = false;
 
     p.interlaced = true;
     auto const jsonI = buildVideoFlowDef(p);

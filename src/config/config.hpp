@@ -106,10 +106,14 @@ namespace mxldl::config
         /// pair (§3.3). Set: the channel captures both and writes one
         /// video/v210a flow.
         std::optional<int> keySubdeviceIndex;
-        /// Fill+key: the fill arrives premultiplied (shaped) by the key and
-        /// is un-premultiplied for MXL's straight v210a fill. Accepted and
+        /// Fill+key: the fill arrives premultiplied (shaped) by the key. It
+        /// is written as it comes and the flow is tagged premultiplied
+        /// (urn:x-livemotion:alpha), unless keyStraighten. Accepted and
         /// ignored on any channel without a key sub-device.
         bool keyPremultiplied = true;
+        /// Fill+key with a premultiplied fill: un-premultiply it and write a
+        /// straight flow (no tag), for readers that only know straight fill.
+        bool keyStraighten = false;
         bool ancEnable = false;
         bool audioEnable = true;
         int audioChannelCount = 16; // DeckLink interleaved width
@@ -154,6 +158,19 @@ namespace mxldl::config
         [[nodiscard]] bool isFillKey() const
         {
             return direction == Direction::Input && keySubdeviceIndex.has_value();
+        }
+
+        /// A fill+key input whose v210a flow carries premultiplied fill
+        /// (tagged urn:x-livemotion:alpha = premultiplied, §3.3).
+        [[nodiscard]] bool isPremultipliedFlow() const
+        {
+            return isFillKey() && keyPremultiplied && !keyStraighten;
+        }
+
+        /// A fill+key input that un-premultiplies its fill (§3.3).
+        [[nodiscard]] bool unpremultipliesFill() const
+        {
+            return isFillKey() && keyPremultiplied && keyStraighten;
         }
 
         [[nodiscard]] int effectiveGrainCount() const;

@@ -1,6 +1,14 @@
 # Changelog
 
-## 1.0.8-lm.3 (Livemotion fork, unreleased)
+## 1.0.8-lm.4 (Livemotion fork, unreleased)
+
+- **A premultiplied fill goes through untouched.** With `CHx_KEY_PREMULTIPLIED=true` (the default) the fill is no longer un-premultiplied. It is written as it comes and the flow says it is premultiplied: the MXL flow definition and the NMOS IS-04 flow carry the tag `"urn:x-livemotion:alpha": ["premultiplied"]`. The vision mixer (lm-mxl-mixer 2.1.0) composites it as premultiplied. This saves 1.6 to 7 ms of CPU per 1080p frame, and no division by a small α amplifies noise or clamps. A flow without the tag is straight; this service never writes `["straight"]` (SPECIFICATION §3.3).
+- **New `CHx_KEY_STRAIGHTEN`** (default `false`): the behaviour of 1.0.8-lm.3. A premultiplied fill is un-premultiplied and the flow is straight (no tag), for readers that only know straight fill. `CHx_KEY_PREMULTIPLIED=false` (a straight fill, copied, no tag) is unchanged.
+- In a premultiplied flow, a fill whose key does not come is written black with its transparent key, so it does not add to what is behind it.
+- `/api/status` and `/statusz` show `flow_alpha` (`premultiplied` or `straight`); `/api/status` also `key_straighten`. The `key_capture_started` log has `flow_alpha`. `CHx_KEY_STRAIGHTEN` is in the settings schema and the channel editor.
+- Tests: the flow definition tag, the config (`KEY_STRAIGHTEN`), the mock channel passing a premultiplied fill through with the tag and blacking it without a key, a straightened channel without the tag; `fillkey-smoke.sh` checks the tag and the fill in all three modes, `nmos-smoke.sh` the IS-04 flow tag of a fill+key input.
+
+## 1.0.8-lm.3 (Livemotion fork)
 
 - **New fill+key input** (SPECIFICATION §3.3). A CG sends fill and key on two ports of one card. An input channel with `CHx_KEY_SUBDEVICE_INDEX` captures both and writes one `video/v210a` flow: the fill plane, then the 10-bit key plane. The key plane is the key port's luma in video range (64 transparent, 940 opaque), what the vision mixer reads. The NMOS flow and sender of such a channel are `video/v210a`.
 - `CHx_KEY_PREMULTIPLIED` (default `true`): the fill arrives premultiplied (shaped) by the key, as CasparCG and Viz send it, and is un-premultiplied, since MXL v210a carries straight fill. Chroma uses the mean α of its two pixels; where α is 0 the pixel is black. Integer only, with a reciprocal table: about 6.5 ms for a 1080p frame where every pixel is semi-transparent and 1.6 ms for a lower third, on one core of a QEMU VM without AVX. `false` copies the fill. The key is accepted and ignored on channels without a key sub-device.

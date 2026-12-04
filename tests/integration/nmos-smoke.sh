@@ -4,7 +4,9 @@
 # registration is not required for this check. Then routes the output's audio
 # receiver to another function's domain and parks its video receiver over
 # IS-05, restarts the process, and checks that both routes are restored
-# (state/connections.json, SPECIFICATION.md §7.7).
+# (state/connections.json, SPECIFICATION.md §7.7). A fill+key input's
+# video/v210a flow carries the tag urn:x-livemotion:alpha = premultiplied
+# (§3.3); the plain input's flow has none.
 #
 # Usage: tests/integration/nmos-smoke.sh [path-to-mxl-decklink]
 set -u -o pipefail
@@ -85,6 +87,14 @@ env -i \
     CH1_AF0_CHANNEL_COUNT=2 \
     CH1_AF0_MAP=0,1 \
     CH1_LABEL=nmos-smoke-out \
+    MOCK_KEY_SUBDEVICES=3 \
+    CH2_DIRECTION=input \
+    CH2_SUBDEVICE_INDEX=2 \
+    CH2_KEY_SUBDEVICE_INDEX=3 \
+    CH2_VIDEO_MODE=HD720p50 \
+    CH2_AUDIO_ENABLE=false \
+    CH2_MXL_VIDEO_FLOW_ID=6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d \
+    CH2_LABEL=nmos-smoke-cg \
     "$BIN" >>"$LOG" 2>&1 &
 PID=$!
 
@@ -141,6 +151,16 @@ for receiver in receivers:
     assert receiver.get("transport") == "urn:x-nmos:transport:mxl"
     media_types = (receiver.get("caps") or {}).get("media_types") or []
     assert media_types, receiver["id"]
+
+# The alpha tag (§3.3): the fill+key input's v210a flow is premultiplied,
+# the plain input's v210 flow has no tag.
+status, flows = get("/x-nmos/node/v1.3/flows")
+by_id = {f["id"]: f for f in flows}
+cg = by_id["6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d"]
+assert cg["media_type"] == "video/v210a", cg["media_type"]
+assert cg["tags"].get("urn:x-livemotion:alpha") == ["premultiplied"], cg["tags"]
+plain = by_id["5fbec3b1-1b0f-417d-9059-8b94a47197ed"]
+assert "urn:x-livemotion:alpha" not in plain.get("tags", {}), plain["tags"]
 
 req = urllib.request.Request(base + f"/x-nmos/connection/v1.2/single/senders/{senders[0]['id']}/transportfile")
 try:

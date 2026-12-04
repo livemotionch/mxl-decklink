@@ -47,6 +47,7 @@
 #include "sdp/json.h"
 
 #include "mxlbridge/domainscan.hpp"
+#include "mxlbridge/flowdef.hpp"
 #include "nmos/route_state.hpp"
 #include "nmos/routing.hpp"
 #include "util/logging.hpp"
@@ -135,6 +136,24 @@ namespace mxldl::nmosnode
                 }
                 obj[us(name)] = std::move(arr);
             }
+        }
+
+        /// A fill+key input with premultiplied fill tags its v210a flow
+        /// urn:x-livemotion:alpha = ["premultiplied"] (§3.3); without the
+        /// tag a v210a flow is straight.
+        void tagAlpha(nmos::resource& flow, config::ChannelConfig const& ch)
+        {
+            if (!ch.isPremultipliedFlow())
+            {
+                return;
+            }
+            if (!flow.data.has_field(nmos::fields::tags) || !flow.data.at(nmos::fields::tags).is_object())
+            {
+                flow.data[nmos::fields::tags] = web::json::value::object();
+            }
+            web::json::value values = web::json::value::array();
+            web::json::push_back(values, web::json::value::string(us(mxlbridge::kAlphaPremultiplied)));
+            flow.data[nmos::fields::tags][us(mxlbridge::kAlphaTag)] = std::move(values);
         }
 
         void tagGroup(nmos::resource& resource, std::string const& group, std::string const& role)
@@ -457,6 +476,7 @@ namespace mxldl::nmosnode
                         source = nmos::make_video_source(us(leg.sourceId), us(deviceId), nmos::clock_names::clk0, rateOf(mode), model.settings);
                         flow = nmos::make_coded_video_flow(us(flowId), us(leg.sourceId), us(deviceId), rateOf(mode), mode.width, mode.height, interlaceOf(mode),
                             nmos::colorspaces::BT709, nmos::transfer_characteristics::SDR, sdp::samplings::YCbCr_4_2_2, 10, videoMedia(*ch), model.settings);
+                        tagAlpha(flow, *ch);
                     }
                     else if (leg.kind == nmosroute::LegKind::Audio)
                     {
@@ -661,6 +681,7 @@ namespace mxldl::nmosnode
                     {
                         flow = nmos::make_coded_video_flow(us(flowId), us(leg.sourceId), us(deviceId), rateOf(mode), mode.width, mode.height, interlaceOf(mode),
                             nmos::colorspaces::BT709, nmos::transfer_characteristics::SDR, sdp::samplings::YCbCr_4_2_2, 10, videoMedia(*ch), model->settings);
+                        tagAlpha(flow, *ch);
                         setLabel(flow, ch->label + " Video", "mxl-decklink flow");
                     }
                     else if (leg.kind == nmosroute::LegKind::Audio)

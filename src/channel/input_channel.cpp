@@ -396,6 +396,7 @@ namespace mxldl::channel
                 {"key_subdevice_index", *_cfg.keySubdeviceIndex},
                 {"video_mode", _currentMode.name},
                 {"premultiplied", _cfg.keyPremultiplied},
+                {"flow_alpha", _cfg.isPremultipliedFlow() ? "premultiplied" : "straight"},
             });
         return true;
     }
@@ -457,6 +458,7 @@ namespace mxldl::channel
             vp.interlaced = mode.interlaced;
             vp.bottomFieldFirst = mode.bottomFieldFirst;
             vp.withAlpha = _cfg.isFillKey();
+            vp.premultipliedAlpha = _cfg.isPremultipliedFlow();
             _videoWriter = std::make_unique<mxlbridge::VideoWriter>(_domain, vp, _cfg.commitBatchHintVideo);
 
             // §4.2 deviation note (IMPLEMENTATION_PLAN.md §3): the actual ring
@@ -816,7 +818,11 @@ namespace mxldl::channel
                     {"reason", key == nullptr ? "no key frame in time" : (!key->valid ? "no key signal" : "key in another format")},
                 });
         }
-        bool const unpremultiply = keyOk && _cfg.keyPremultiplied;
+        // Premultiplied flow: the fill goes through as it comes. Without its
+        // key it is written black, since a premultiplied fill over a
+        // transparent key would add to what is behind it.
+        bool const unpremultiply = keyOk && _cfg.unpremultipliesFill();
+        bool const blackFill = !keyOk && _cfg.isPremultipliedFlow();
 
         // Frame lines first, first + step, ... into one grain.
         auto writeLines = [&](std::uint64_t grainIndex, std::uint32_t first, std::uint32_t step) {
@@ -833,6 +839,10 @@ namespace mxldl::channel
                     if (unpremultiply)
                     {
                         util::unpremultiplyV210Row(src, k, fill.width, dstFill);
+                    }
+                    else if (blackFill)
+                    {
+                        util::blackV210Row(fill.width, dstFill);
                     }
                     else
                     {
