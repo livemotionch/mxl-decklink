@@ -87,6 +87,20 @@ TEST_CASE("NMOS legs are stable and activations retarget one MXL flow")
     missing.domainId = "22222222-2222-4222-8222-222222222222";
     missing.flowId = "5fbec3b1-1b0f-417d-9059-8b94a47197ed";
     CHECK(nmosroute::applyActivation(channels, legs, missing, domains, domainDir.string()).has_value());
+
+    // A known domain whose directory is gone (its function restarting): an IS-05
+    // PATCH is accepted and the output waits for the domain (§7.7).
+    auto const goneDir = std::filesystem::temp_directory_path() / ("mxldl-nmos-gone-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(goneDir);
+    domains.push_back({"33333333-3333-4333-8333-333333333333", goneDir.string()});
+    nmosroute::Activation gone = enableReceiver;
+    gone.domainId = domains.back().id;
+    gone.flowId = "7c1f0a7e-3d4b-4f52-9a61-2b8c9d0e1f23";
+    CHECK(nmosroute::applyActivation(channels, legs, gone, domains, domainDir.string()).has_value());
+    CHECK_FALSE(nmosroute::applyActivation(channels, legs, gone, domains, domainDir.string(), false).has_value());
+    CHECK(channels[1].videoMxlActive);
+    CHECK(channels[1].videoFlowId.toString() == "7c1f0a7e-3d4b-4f52-9a61-2b8c9d0e1f23");
+    CHECK(channels[1].readerDomainPath == goneDir.string());
     std::filesystem::remove_all(domainDir);
 }
 

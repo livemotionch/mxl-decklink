@@ -342,6 +342,16 @@ namespace mxldl::nmosnode
                 found.push_back(nmosroute::DomainBinding{primaryDomainId, primaryDomainPath});
             }
             std::lock_guard const lock{domainsMu};
+            // A domain seen before keeps its binding while its directory is gone: a function that
+            // restarts removes it (MXL_CLEANUP_ON_EXIT) and makes it again under the same id, and an
+            // activation in that gap must still find it.
+            for (auto const& old : domains)
+            {
+                if (std::none_of(found.begin(), found.end(), [&](nmosroute::DomainBinding const& d) { return d.id == old.id; }))
+                {
+                    found.push_back(old);
+                }
+            }
             domains = std::move(found);
         }
 
@@ -749,7 +759,12 @@ namespace mxldl::nmosnode
                     refreshDomains(); // a domain created after the start
                     known = knownDomains();
                 }
-                if (auto const err = nmosroute::applyActivation(cfgs, legs, job.activation, known, primaryDomainPath))
+                // A receiver's domain whose directory is not there yet is accepted, as on a restore
+                // (§7.7): nmos-cpp already answered the PATCH and shows it active, so a rejection here
+                // would leave the output disabled while the controller sees it connected (a function
+                // restarting with MXL_CLEANUP_ON_EXIT re-creates its domain only after its NMOS node
+                // is back). The output's bring-up retries until the domain and the flow exist.
+                if (auto const err = nmosroute::applyActivation(cfgs, legs, job.activation, known, primaryDomainPath, false))
                 {
                     log::error("nmos_activation_rejected", {{"leg", job.activation.legId}, {"details", *err}});
                     continue;

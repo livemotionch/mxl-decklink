@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.8-lm.6 (Livemotion fork)
+
+- **An IS-05 route to a domain that is not there yet is applied, not dropped.** A receiver PATCH whose MXL domain directory was missing (its function restarting with `MXL_CLEANUP_ON_EXIT=true`, which makes the directory again only after its NMOS node is back) was answered 200 by nmos-cpp and then rejected by the worker (`nmos_activation_rejected`, `MXL domain directory does not exist`). The output stayed disabled while its `/active` and the registry showed it connected, so the controller never routed it again: a black SDI output until someone re-routed it by hand (lm-ob1-replay1, 2026-12-04). It is now applied as a restored route is (§7.7): the output's bring-up retries until the domain and the flow exist. A domain seen before also keeps its id-to-directory binding while the directory is gone, so an activation in that gap still finds it. Tests: `applyActivation` to a known domain without its directory; `nmos-smoke.sh` routes the video to a removed domain and checks the activation is applied.
+
 ## 1.0.8-lm.5 (Livemotion fork)
 
 - **A/V sync delays per channel** (SPECIFICATION §3.11, the stack's A/V sync contract v1). Each channel has a video and an audio delay of 0 to 1000 ms. An input stamps that path that much later than at arrival (video: grain index + whole frames, both fields of an interlaced frame; ANC and fill+key follow the video; audio: sample index + the delay); an output reads that path that much later (video further behind the newest grain, audio at the output position less its delay, on the same TAI grid; the sync-group wait waits for the later of both). The video delay is rounded up to whole frames and the excess is added to the audio delay, so the difference stays exact to the sample (50p, video 30 ms, audio 0: 2 frames and 10 ms). Both 0 is the behaviour of 1.0.8-lm.4.

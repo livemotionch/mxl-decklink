@@ -67,7 +67,8 @@ namespace mxldl::nmosroute
     /// own reader domain path are updated. Returns an error string when the
     /// leg, domain, or flow id is not usable; `channels` is unchanged in that
     /// case. `requireDomainDirectory` false accepts a receiver domain whose
-    /// directory does not exist yet (a restored route waits for it).
+    /// directory does not exist yet (a restored route, or an IS-05 PATCH,
+    /// waits for it).
     [[nodiscard]] std::optional<std::string> applyActivation(std::vector<config::ChannelConfig>& channels, std::vector<Leg> const& legs,
         Activation const& activation, std::vector<DomainBinding> const& domains, std::string const& primaryDomainPath,
         bool requireDomainDirectory = true);

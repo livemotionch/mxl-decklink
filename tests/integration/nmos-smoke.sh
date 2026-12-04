@@ -232,5 +232,38 @@ print("restored", json.dumps(params), json.dumps(subscription))
 PY
 grep -q '"event":"nmos_connection_restored"' "$LOG" || fail "no nmos_connection_restored log"
 say "IS-05 routes restored after the restart"
+
+# The other function restarts with MXL_CLEANUP_ON_EXIT: its domain directory is
+# gone while the controller routes the output's video to it again. nmos-cpp
+# answers the PATCH at once, so the activation must be applied (the output waits
+# for the domain), not rejected behind a /active that shows it connected (§7.7).
+rm -rf "$OTHER"
+python3 - "$NMOS_PORT" "$OTHER_ID" <<'PY' || fail "IS-05 activation to a missing domain failed"
+import json, sys, urllib.request
+port, other = sys.argv[1], sys.argv[2]
+base = f"http://127.0.0.1:{port}"
+with urllib.request.urlopen(base + "/x-nmos/node/v1.3/receivers", timeout=3) as resp:
+    receivers = json.load(resp)
+video = next(r for r in receivers if r["format"] == "urn:x-nmos:format:video" and r["label"].startswith("nmos-smoke-out"))
+req = urllib.request.Request(base + f"/x-nmos/connection/v1.2/single/receivers/{video['id']}/staged",
+                             data=json.dumps({"master_enable": True, "sender_id": "1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e",
+                                              "activation": {"mode": "activate_immediate"},
+                                              "transport_params": [{"mxl_domain_id": other, "mxl_flow_id": "d00dfeed-1111-4222-8333-444455556666"}]}).encode(),
+                             method="PATCH", headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=5) as resp:
+    assert resp.status == 200, resp.status
+print(video["id"])
+PY
+deadline=$(( $(date +%s) + 10 ))
+until grep -q '"event":"nmos_activation_applied".*"flow_id":"d00dfeed-1111-4222-8333-444455556666"' "$LOG"; do
+    grep -q '"event":"nmos_activation_rejected"' "$LOG" && fail "the activation to a domain that is not there yet was rejected"
+    (( $(date +%s) < deadline )) || fail "the activation to a missing domain was not applied"
+    sleep 0.2
+done
+mkdir -p "$OTHER"
+printf '{"id":"%s","label":"nmos-smoke other function"}\n' "$OTHER_ID" >"$OTHER/domain_def.json"
+sleep 1
+kill -0 "$PID" 2>/dev/null || fail "the process died waiting for the domain"
+say "IS-05 activation to a domain that is not there yet applied; the output waits for it"
 stop_node
 say "passed"
