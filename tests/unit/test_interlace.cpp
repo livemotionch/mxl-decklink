@@ -26,6 +26,7 @@
 #include "mxlbridge/videowriter.hpp"
 #include "ops/metrics.hpp"
 #include "util/anc.hpp"
+#include "util/audioconv.hpp"
 #include "util/interlace.hpp"
 #include "util/v210.hpp"
 
@@ -138,6 +139,32 @@ TEST_CASE("frame index k from the frame's start time: grain 2k for the first fie
     auto const start2 = ::mxlIndexToTimestamp(&i5994, k2);
     CHECK(util::firstFieldGrainIndex(i5994, start2 + 33'366'667ULL + 2'000'000ULL) == 2 * k2);
     CHECK(::mxlIndexToTimestamp(&field5994, 2 * k2) == start2);
+}
+
+TEST_CASE("progressive: the grain of the frame's start, not of its arrival; its audio packet ends at the next frame's sample index")
+{
+    // Before 1.0.8-lm.7 a progressive frame took the grain of its arrival time (one
+    // frame after its start) while its audio packet ended at the arrival
+    // time: on an SDI loop the sound was up to a frame early.
+    mxlRational const p50{50, 1};
+    mxlRational const audioRate{48000, 1};
+    std::uint64_t const k = 89'606'623'172ULL;
+    auto const frameStart = ::mxlIndexToTimestamp(&p50, k);
+    for (std::int64_t const lateMs : {0, 1, 5, 9, -9})
+    {
+        CAPTURE(lateMs);
+        auto const arrival = static_cast<std::uint64_t>(static_cast<std::int64_t>(frameStart + 20'000'000ULL) + lateMs * 1'000'000LL);
+        auto const frame = util::frameStartIndex(p50, arrival);
+        CHECK(frame == k);
+        // The frame's 960 samples: they start at the frame's start time.
+        auto const audioEnd = util::audioSampleIndexOfFrame(p50, frame + 1);
+        CHECK(audioEnd - util::audioSampleIndexOfFrame(p50, frame) == 960);
+        CHECK(audioEnd - 960 == ::mxlTimestampToIndex(&audioRate, frameStart));
+    }
+    // Interlaced: the same frame index, two field grains.
+    mxlRational const i50{25, 1};
+    auto const arrival = ::mxlIndexToTimestamp(&i50, k / 2) + 40'000'000ULL + 2'000'000ULL;
+    CHECK(util::firstFieldGrainIndex(i50, arrival) == 2 * util::frameStartIndex(i50, arrival));
 }
 
 TEST_CASE("newest complete frame of a field head")

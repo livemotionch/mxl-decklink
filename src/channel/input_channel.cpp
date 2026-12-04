@@ -7,6 +7,7 @@
 
 #include <mxl/time.h>
 
+#include "util/audioconv.hpp"
 #include "util/fillkey.hpp"
 #include "util/interlace.hpp"
 #include "util/logging.hpp"
@@ -702,26 +703,21 @@ namespace mxldl::channel
         }
 
         auto const tai = frameTimestampTai(video);
-        // Interlaced (util/interlace.hpp): frame k from the frame's start
-        // time at the frame rate (the frame arrives one frame period after it
-        // started); its first field goes to grain 2k, the second to 2k + 1.
-        // Progressive: the grain of the arrival time, as before.
+        // The frame's start (util/interlace.hpp): the frame arrives once it
+        // is complete, one frame period after it started, and MXL stamps a
+        // grain with the time of its start. Its audio packet holds the
+        // samples of the same frame and is stamped on the same frame below,
+        // so picture and sound of one instant carry the same TAI time.
+        // Before 1.0.8-lm.7 a progressive frame took the grain of its
+        // arrival time (one frame late) while its audio ended at the arrival
+        // time: the sound was up to one frame early, depending on the phase
+        // of the SDI frames against the TAI grid.
+        // Interlaced (util/interlace.hpp): the first field of frame k goes to
+        // grain 2k, the second to 2k + 1.
         bool const fields = _currentMode.interlaced;
         mxlRational const frameRate{_currentMode.rateNumerator, _currentMode.rateDenominator};
-        std::uint64_t grainIndex = 0; // interlaced: the first field's grain
-        if (fields)
-        {
-            grainIndex = util::firstFieldGrainIndex(frameRate, tai);
-        }
-        else
-        {
-            mxlRational rate = frameRate;
-            if (_videoWriter)
-            {
-                rate = _videoWriter->grainRate();
-            }
-            grainIndex = ::mxlTimestampToIndex(&rate, tai);
-        }
+        auto const frameIndex = util::frameStartIndex(frameRate, tai);
+        std::uint64_t grainIndex = fields ? 2 * frameIndex : frameIndex; // interlaced: the first field's grain
         // A/V sync (§3.11): the video stamped later by whole frames (both
         // fields of an interlaced frame). Fill+key and ANC follow this index.
         grainIndex += static_cast<std::uint64_t>(_avApplied.videoGrains);
@@ -815,9 +811,15 @@ namespace mxldl::channel
         // Audio (§3.4): deinterleave + float conversion into each mapped flow.
         if (audio != nullptr && !_audioFlows.empty())
         {
-            mxlRational const audioRate{48000, 1};
+            // The packet's samples are those of this frame: they end at the
+            // sample index of the frame after it (the TAI grid of the video,
+            // util/audioconv.hpp), as an output plays them with the frame.
             // A/V sync (§3.11): the audio stamped later by its delay.
-            auto const nowEnd = ::mxlTimestampToIndex(&audioRate, tai) + static_cast<std::uint64_t>(_avApplied.audioSamples);
+            auto const nowEnd = util::audioSampleIndexOfFrame(frameRate, frameIndex + 1) + static_cast<std::uint64_t>(_avApplied.audioSamples);
+            // The packets continue one another; when the frames slip against
+            // the TAI grid (a frame repeated or skipped: an input not locked
+            // to the TAI clock), the audio follows the video at once.
+            auto const halfFrame = (util::audioSampleIndexOfFrame(frameRate, frameIndex + 1) - util::audioSampleIndexOfFrame(frameRate, frameIndex)) / 2;
             if (!_audioIndexValid)
             {
                 _nextAudioEndIndex = nowEnd;
@@ -826,10 +828,12 @@ namespace mxldl::channel
             else
             {
                 _nextAudioEndIndex += audio->sampleFrames;
-                // Resync when drift against the TAI grid exceeds 100 ms
-                // (§3.4: no rate compensation, but discontinuities must heal).
+                // Resync when the packets drift from the frame's samples by
+                // half a frame or more (§3.4: no rate compensation, but
+                // discontinuities heal; 29.97: packets of 1601/1602 samples
+                // differ from the grid by a sample or two).
                 auto const drift = _nextAudioEndIndex > nowEnd ? _nextAudioEndIndex - nowEnd : nowEnd - _nextAudioEndIndex;
-                if (drift > 4800)
+                if (drift >= halfFrame)
                 {
                     log::warn("audio_index_resync",
                         {

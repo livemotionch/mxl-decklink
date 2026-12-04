@@ -32,6 +32,14 @@ namespace mxldl::util
         return fieldHead == 0 ? 0 : (fieldHead - 1) / 2;
     }
 
+    /// Capture: the TAI frame index k (at the frame rate) of the start of the
+    /// frame that arrived at TAI `arrivalTai`: a DeckLink frame arrives
+    /// (hardware reference timestamp, callback) once it is complete, one
+    /// frame period after it started. MXL stamps a grain with the capture
+    /// time of its start; the input stamps the frame's audio packet on the
+    /// same frame (its samples end at the sample index of frame k + 1).
+    std::uint64_t frameStartIndex(mxlRational const& frameRate, std::uint64_t arrivalTai);
+
     /// Capture: grain index 2k of the first field of the frame that arrived
     /// at TAI `arrivalTai`. k is the TAI frame index (at the frame rate) of
     /// the frame's start, one frame period before it arrived.
