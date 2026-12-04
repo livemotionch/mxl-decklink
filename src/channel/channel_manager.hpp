@@ -69,6 +69,8 @@ namespace mxldl::channel
             int readOffsetGrains = 0; // outputs: effective read offset
             dl::SdiOutputConfig sdiOutput; // outputs: read at bring-up
             std::uint64_t reconnects = 0;
+            bool keySignalLocked = false; // fill+key inputs
+            std::uint64_t keyMissing = 0; // fill+key inputs
             std::uint64_t grainsCommitted = 0;
             std::uint32_t bufferedAudioFrames = 0;
             std::uint32_t bufferedVideoFrames = 0;

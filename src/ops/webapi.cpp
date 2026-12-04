@@ -294,6 +294,16 @@ namespace mxldl::ops
                 << ",\"active_video_flow_id\":" << jstr(v.activeVideoFlowId) << ",\"frames_total\":" << v.framesTotal
                 << ",\"frames_dropped\":" << v.framesDropped << ",\"frames_repeated\":" << v.framesRepeated << ",\"read_offset_grains\":" << v.readOffsetGrains << ",\"reconnects\":" << v.reconnects << ",\"grains_committed\":" << v.grainsCommitted
                 << ",\"last_frame_tai_ns\":" << v.lastFrameTaiNs;
+            // Fill+key inputs (§3.3); null otherwise.
+            if (v.cfg.isFillKey())
+            {
+                out << ",\"key_subdevice_index\":" << *v.cfg.keySubdeviceIndex << ",\"key_signal_locked\":" << (v.keySignalLocked ? "true" : "false")
+                    << ",\"key_premultiplied\":" << (v.cfg.keyPremultiplied ? "true" : "false") << ",\"key_missing\":" << v.keyMissing;
+            }
+            else
+            {
+                out << ",\"key_subdevice_index\":null,\"key_signal_locked\":null,\"key_premultiplied\":null,\"key_missing\":null";
+            }
             appendAudioJson(out, v, &flowById);
             out << "}";
         }

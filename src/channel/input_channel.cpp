@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "input_channel.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cstring>
 
 #include <mxl/time.h>
 
+#include "util/fillkey.hpp"
 #include "util/interlace.hpp"
 #include "util/logging.hpp"
 #include "util/threading.hpp"
@@ -26,6 +29,17 @@ namespace mxldl::channel
         // §3.8: grace period so readers can consume the last valid grain.
         constexpr auto kFormatChangeGrace = std::chrono::seconds(5);
 
+        // Fill+key: a key capture that failed to open is tried again after this.
+        constexpr std::uint64_t kKeyRetryNs = 5'000'000'000ULL;
+        // Fill+key: no key frame for this long counts as no key signal.
+        constexpr std::uint64_t kKeyStaleNs = 500'000'000ULL;
+
+        std::uint64_t framePeriodNs(config::VideoMode const& mode)
+        {
+            return static_cast<std::uint64_t>(1'000'000'000ULL * static_cast<std::uint64_t>(mode.rateDenominator) /
+                                              static_cast<std::uint64_t>(mode.rateNumerator));
+        }
+
         config::VideoMode autoStartMode()
         {
             // Auto-detect channels start with a common HD mode; the card
@@ -35,12 +49,13 @@ namespace mxldl::channel
     }
 
     InputChannel::InputChannel(config::Config const& globalCfg, config::ChannelConfig const& chCfg, dl::ISubDevice& subDevice,
-        mxlbridge::Domain& domain, ops::Registry& metrics, std::string cardIdLabel)
+        mxlbridge::Domain& domain, ops::Registry& metrics, std::string cardIdLabel, dl::ISubDevice* keySubDevice)
         : _globalCfg(globalCfg)
         , _cfg(chCfg)
         , _subDevice(subDevice)
         , _domain(domain)
         , _cardIdLabel(std::move(cardIdLabel))
+        , _keySubDevice(keySubDevice)
     {
         _useHardwareTimestamps.store(globalCfg.timestampSource == config::TimestampSourceCfg::Hardware);
         _status.setActiveVideoFlowId(_cfg.videoFlowId.toString());
@@ -67,6 +82,15 @@ namespace mxldl::channel
             labels);
         _callbackDuration =
             &metrics.histogram("mxl_decklink_callback_duration_seconds", "DeckLink callback duration", ops::Registry::latencyBuckets(), labels);
+
+        if (_cfg.isFillKey())
+        {
+            _keyMissingTotal = &metrics.counter("mxl_decklink_key_missing_total", "Fill+key: fills written with a transparent key (no key in time)", labels);
+            _keyLockGauge = &metrics.gauge("mxl_decklink_key_signal_lock", "Fill+key: key input signal lock (0/1)", labels);
+            _pairer = std::make_unique<FillKeyPairer>([this](FillKeyPairer::Fill const& fill, FillKeyPairer::Key const* key) {
+                composeFillKey(fill, key);
+            });
+        }
     }
 
     InputChannel::~InputChannel()
@@ -168,6 +192,15 @@ namespace mxldl::channel
             if (havePending)
             {
                 performFormatChange();
+            }
+
+            // Fill+key: open the key capture again when it failed.
+            if (_cfg.isFillKey() && _keySubDevice != nullptr && !_keyCapture && util::taiNowNs() >= _keyRetryAtNs)
+            {
+                if (!openKeyCapture())
+                {
+                    _keyRetryAtNs = util::taiNowNs() + kKeyRetryNs;
+                }
             }
 
             // §3.6: reset cycle after prolonged signal loss.
@@ -272,9 +305,31 @@ namespace mxldl::channel
                 }
             }
 
+            // Fill+key: the key capture runs before the fill's, so the first
+            // fills find their keys.
+            if (_cfg.isFillKey())
+            {
+                _pairer->setMatchOnHardware(_useHardwareTimestamps.load());
+                if (_keySubDevice == nullptr)
+                {
+                    log::error("key_subdevice_missing",
+                        {
+                            {"channel_index", _cfg.index},
+                            {"key_subdevice_index", *_cfg.keySubdeviceIndex},
+                            {"details", "the card has no such sub-device; the fill is written with a transparent key"},
+                        });
+                }
+                else if (!openKeyCapture())
+                {
+                    // The fill stays on (with a transparent key); the supervisor retries.
+                    _keyRetryAtNs = util::taiNowNs() + kKeyRetryNs;
+                }
+            }
+
             if (auto const err = _capture->start())
             {
                 log::error("capture_start_failed", {{"channel_index", _cfg.index}, {"details", *err}});
+                closeKeyCapture();
                 _capture->disable();
                 _capture.reset();
                 destroyWriters();
@@ -296,15 +351,70 @@ namespace mxldl::channel
         catch (std::exception const& e)
         {
             log::error("input_channel_bringup_exception", {{"channel_index", _cfg.index}, {"details", e.what()}});
+            closeKeyCapture();
             _capture.reset();
             destroyWriters();
             return false;
         }
     }
 
+    bool InputChannel::openKeyCapture()
+    {
+        auto capture = _keySubDevice->openCapture();
+        if (!capture)
+        {
+            log::warn("key_capture_open_failed", {{"channel_index", _cfg.index}, {"key_subdevice_index", *_cfg.keySubdeviceIndex}});
+            return false;
+        }
+        // Video only, in the fill's mode (auto mode: the fill's detected
+        // mode). A key in another format arrives without signal: no key.
+        dl::ICaptureSession::Params params;
+        params.mode = _currentMode;
+        params.enableFormatDetection = false;
+        params.pixelFormat = config::PixelFormat::YUV10;
+        params.audioEnable = false;
+        params.collectAncPackets = false;
+        dl::CaptureCallbacks callbacks;
+        callbacks.onFrame = [this](dl::VideoFrameView const& v, dl::AudioPacketView const* /*audio*/) {
+            handleKeyFrame(v);
+        };
+        if (auto const err = capture->enable(params, std::move(callbacks)))
+        {
+            log::warn("key_capture_enable_failed", {{"channel_index", _cfg.index}, {"details", *err}});
+            return false;
+        }
+        if (auto const err = capture->start())
+        {
+            log::warn("key_capture_start_failed", {{"channel_index", _cfg.index}, {"details", *err}});
+            capture->disable();
+            return false;
+        }
+        _keyCapture = std::move(capture);
+        log::info("key_capture_started",
+            {
+                {"channel_index", _cfg.index},
+                {"key_subdevice_index", *_cfg.keySubdeviceIndex},
+                {"video_mode", _currentMode.name},
+                {"premultiplied", _cfg.keyPremultiplied},
+            });
+        return true;
+    }
+
+    void InputChannel::closeKeyCapture()
+    {
+        if (_keyCapture)
+        {
+            _keyCapture->stop();
+            _keyCapture->disable();
+            _keyCapture.reset();
+        }
+        _status.keySignalLocked.store(false);
+    }
+
     void InputChannel::tearDownStreaming()
     {
         _streamingUp.store(false);
+        closeKeyCapture();
         if (_capture)
         {
             _capture->stop();
@@ -318,6 +428,18 @@ namespace mxldl::channel
         std::optional<util::Uuid> const& ancId)
     {
         std::lock_guard const lock{_writerMutex};
+        _writerInterlaced = mode.interlaced;
+        _keyExpectWidth.store(mode.width);
+        _keyExpectHeight.store(mode.height);
+        _writerBottomFieldFirst = mode.bottomFieldFirst;
+        if (_pairer)
+        {
+            _pairer->reset();
+            _pairer->setFramePeriodNs(framePeriodNs(mode));
+            _transparentKeyRow.assign(util::alpha10RowBytes(mode.width), 0);
+            std::vector<std::uint16_t> const transparent(mode.width, util::kKeyTransparent);
+            util::packAlpha10(transparent.data(), mode.width, _transparentKeyRow.data());
+        }
 
         if (_cfg.videoMxlActive && !videoId.isNil())
         {
@@ -334,7 +456,7 @@ namespace mxldl::channel
             vp.rateDenominator = mode.rateDenominator;
             vp.interlaced = mode.interlaced;
             vp.bottomFieldFirst = mode.bottomFieldFirst;
-            vp.withAlpha = _cfg.pixelFormat == config::PixelFormat::YUVA10;
+            vp.withAlpha = _cfg.isFillKey();
             _videoWriter = std::make_unique<mxlbridge::VideoWriter>(_domain, vp, _cfg.commitBatchHintVideo);
 
             // §4.2 deviation note (IMPLEMENTATION_PLAN.md §3): the actual ring
@@ -405,6 +527,11 @@ namespace mxldl::channel
     {
         _writersValid.store(false);
         std::lock_guard const lock{_writerMutex};
+        if (_pairer)
+        {
+            // No capture thread is inside the pairer: both need the lock.
+            _pairer->reset();
+        }
         _videoWriter.reset();
         _audioFlows.clear();
         _ancWriter.reset();
@@ -435,6 +562,15 @@ namespace mxldl::channel
                 setState(State::Degraded);
             }
             _status.signalLocked.store(false);
+            if (_pairer && _writersValid.load(std::memory_order_acquire))
+            {
+                // A fill still waiting for its key is written now.
+                std::shared_lock lock{_writerMutex, std::try_to_lock};
+                if (lock.owns_lock())
+                {
+                    _pairer->flushPendingFill();
+                }
+            }
             return;
         }
         if (_signalLossSinceTai.exchange(0) != 0)
@@ -453,7 +589,7 @@ namespace mxldl::channel
             return; // format change in progress (§3.8), or every MXL leg is disabled
         }
         // The hot path must never block behind the format-change path.
-        std::unique_lock lock{_writerMutex, std::try_to_lock};
+        std::shared_lock lock{_writerMutex, std::try_to_lock};
         if (!lock.owns_lock())
         {
             return;
@@ -486,6 +622,27 @@ namespace mxldl::channel
             _framesTotal->inc();
             _status.framesTotal.fetch_add(1);
             _status.lastFrameTaiNs.store(tai);
+        }
+        else if (_pairer)
+        {
+            // Fill+key (§3.3): written with its key by whichever capture
+            // arrives second (composeFillKey).
+            FillKeyPairer::Fill fill;
+            fill.bytes = video.bytes;
+            fill.rowBytes = video.rowBytes;
+            fill.width = video.width;
+            fill.height = video.height;
+            fill.stamp.arrivalNs = callbackStart;
+            fill.stamp.hasHardware = video.hasHardwareTimestamp;
+            fill.stamp.hardwareNs = video.hardwareTimestampNs;
+            fill.grainIndex = grainIndex;
+            fill.tai = tai;
+            if (video.bytes != nullptr)
+            {
+                _pairer->onFill(fill);
+            }
+            _framesTotal->inc();
+            _status.framesTotal.fetch_add(1);
         }
         else
         {
@@ -617,6 +774,121 @@ namespace mxldl::channel
         _callbackDuration->observe(static_cast<double>(util::taiNowNs() - callbackStart) / 1e9);
     }
 
+    void InputChannel::handleKeyFrame(dl::VideoFrameView const& video)
+    {
+        auto const now = util::taiNowNs();
+        _lastKeyFrameNs.store(now);
+        bool const hasSignal = !video.hasNoInputSource && video.bytes != nullptr;
+        _status.keySignalLocked.store(hasSignal && video.width == _keyExpectWidth.load() && video.height == _keyExpectHeight.load());
+        if (!_writersValid.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        std::shared_lock lock{_writerMutex, std::try_to_lock};
+        if (!lock.owns_lock())
+        {
+            return;
+        }
+        FrameStamp stamp;
+        stamp.arrivalNs = now;
+        stamp.hasHardware = video.hasHardwareTimestamp;
+        stamp.hardwareNs = video.hardwareTimestampNs;
+        _pairer->onKey(video.bytes, video.rowBytes, video.width, video.height, stamp, hasSignal);
+    }
+
+    void InputChannel::composeFillKey(FillKeyPairer::Fill const& fill, FillKeyPairer::Key const* key)
+    {
+        if (!_videoWriter)
+        {
+            return;
+        }
+        bool const keyOk = key != nullptr && key->valid && key->width == fill.width && key->height == fill.height;
+        if (!keyOk)
+        {
+            // No key in time, no key signal, or a key in another format: the
+            // graphic goes transparent rather than a full-frame fill on air.
+            _keyMissingTotal->inc();
+            _status.keyMissing.fetch_add(1);
+            log::debug("key_missing",
+                {
+                    {"channel_index", _cfg.index},
+                    {"grain_index", fill.grainIndex},
+                    {"reason", key == nullptr ? "no key frame in time" : (!key->valid ? "no key signal" : "key in another format")},
+                });
+        }
+        bool const unpremultiply = keyOk && _cfg.keyPremultiplied;
+
+        // Frame lines first, first + step, ... into one grain.
+        auto writeLines = [&](std::uint64_t grainIndex, std::uint32_t first, std::uint32_t step) {
+            return _videoWriter->writeGrain(grainIndex, [&](mxlbridge::VideoWriter::GrainPlanes const& p) {
+                std::uint32_t const lines = fill.height > first ? (fill.height - first + step - 1) / step : 0;
+                std::uint32_t const rows = std::min(p.rows, lines);
+                std::size_t const fillCopy = std::min(fill.rowBytes, p.fillRowBytes);
+                for (std::uint32_t r = 0; r < rows; ++r)
+                {
+                    std::size_t const line = first + static_cast<std::size_t>(r) * step;
+                    std::uint8_t const* src = fill.bytes + line * fill.rowBytes;
+                    std::uint8_t* dstFill = p.fill + r * p.fillRowBytes;
+                    std::uint16_t const* k = keyOk ? key->samples.data() + line * key->stride : nullptr;
+                    if (unpremultiply)
+                    {
+                        util::unpremultiplyV210Row(src, k, fill.width, dstFill);
+                    }
+                    else
+                    {
+                        std::memcpy(dstFill, src, fillCopy);
+                    }
+                    if (p.key != nullptr)
+                    {
+                        std::uint8_t* dstKey = p.key + r * p.keyRowBytes;
+                        if (k != nullptr)
+                        {
+                            util::packAlpha10(k, fill.width, dstKey);
+                        }
+                        else
+                        {
+                            std::memcpy(dstKey, _transparentKeyRow.data(), std::min(p.keyRowBytes, _transparentKeyRow.size()));
+                        }
+                    }
+                }
+            });
+        };
+
+        auto const commitStart = util::taiNowNs();
+        mxlStatus status;
+        std::uint64_t grains = 1;
+        if (_writerInterlaced)
+        {
+            // Both planes of each field (util/interlace.hpp).
+            grains = 2;
+            auto const first = util::fieldParity(fill.grainIndex, _writerBottomFieldFirst);
+            status = writeLines(fill.grainIndex, first, 2);
+            if (status == MXL_STATUS_OK)
+            {
+                status = writeLines(fill.grainIndex + 1, first ^ 1U, 2);
+            }
+        }
+        else
+        {
+            status = writeLines(fill.grainIndex, 0, 1);
+        }
+
+        if (status == MXL_STATUS_OK)
+        {
+            _commitLatency->observe(static_cast<double>(util::taiNowNs() - commitStart) / 1e9);
+            _grainsCommitted->inc(static_cast<double>(grains));
+            _grainsWrittenBytes->inc(static_cast<double>(grains * _videoWriter->grainPayloadSize()));
+            _status.grainsCommitted.fetch_add(grains);
+            _status.lastFrameTaiNs.store(fill.tai);
+            _headIndexGauge->set(static_cast<double>(fill.grainIndex + grains - 1));
+        }
+        else
+        {
+            _framesDropped->inc();
+            _status.framesDropped.fetch_add(1);
+        }
+    }
+
     void InputChannel::handleFormatChange(dl::FormatChange const& fc)
     {
         log::info("format_change_detected",
@@ -654,6 +926,16 @@ namespace mxldl::channel
             log::error("format_change_reenable_failed", {{"channel_index", _cfg.index}, {"details", *err}});
             tearDownStreaming();
             return; // supervisor loop re-runs bringUp with backoff
+        }
+        if (_keyCapture)
+        {
+            // The key follows the fill's mode.
+            if (auto const err = _keyCapture->changeMode(fc.newMode))
+            {
+                log::warn("key_capture_mode_change_failed", {{"channel_index", _cfg.index}, {"details", *err}});
+                closeKeyCapture();
+                _keyRetryAtNs = 0; // the supervisor opens it again in the new mode
+            }
         }
         _currentMode = fc.newMode;
         _status.setActiveModeName(_currentMode.name);
@@ -724,6 +1006,15 @@ namespace mxldl::channel
 
     void InputChannel::housekeeping()
     {
+        if (_cfg.isFillKey())
+        {
+            // No key frame for a while (key capture down): no key signal.
+            if (util::taiNowNs() - _lastKeyFrameNs.load() > kKeyStaleNs)
+            {
+                _status.keySignalLocked.store(false);
+            }
+            _keyLockGauge->set(_status.keySignalLocked.load() ? 1.0 : 0.0);
+        }
         if (!_streamingUp.load() || !_capture)
         {
             return;

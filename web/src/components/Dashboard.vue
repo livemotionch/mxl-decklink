@@ -134,6 +134,13 @@ onUnmounted(() => clearInterval(timer));
             <td>{{ c.active_video_mode || c.video_mode_setting }}</td>
             <td :title="signalLabel(c).title">
               <Pill :text="signalLabel(c).text" :kind="signalLabel(c).kind" />
+              <span
+                v-if="c.key_subdevice_index != null"
+                :title="`Key on sub-device ${c.key_subdevice_index}; ${c.key_missing} fills without key`"
+                style="margin-left:.3rem"
+              >
+                <Pill :text="c.key_signal_locked ? 'key locked' : 'no key'" :kind="c.key_signal_locked ? 'on' : 'off'" />
+              </span>
             </td>
             <td>
               <Pill :text="audioSummary(c).text" :kind="audioSummary(c).kind" />

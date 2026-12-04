@@ -7,11 +7,14 @@
 
 #include "util/interlace.hpp"
 #include "util/logging.hpp"
+#include "util/v210.hpp"
 
 namespace mxldl::mxlbridge
 {
     VideoWriter::VideoWriter(Domain& domain, VideoFlowParams const& params, int commitBatchHint)
         : _domain(domain)
+        , _width(params.width)
+        , _withAlpha(params.withAlpha)
         , _flowIdString(params.id.toString())
     {
         auto const flowDef = buildVideoFlowDef(params);
@@ -89,8 +92,7 @@ namespace mxldl::mxlbridge
         return ::mxlFlowWriterCommitGrain(_writer, &info);
     }
 
-    mxlStatus VideoWriter::writeFrameWithKey(std::uint64_t grainIndex, std::uint8_t const* fill, std::size_t fillBytes, std::uint8_t const* key,
-        std::size_t keyBytes)
+    mxlStatus VideoWriter::writeGrain(std::uint64_t grainIndex, std::function<void(GrainPlanes const&)> const& write)
     {
         mxlGrainInfo info{};
         std::uint8_t* payload = nullptr;
@@ -99,19 +101,40 @@ namespace mxldl::mxlbridge
         {
             return status;
         }
-        // v210a layout: fill plane followed by the 10-bit alpha plane.
-        std::size_t const total = fillBytes + keyBytes;
-        std::size_t const cap = info.grainSize;
-        std::size_t const fillCopy = fillBytes < cap ? fillBytes : cap;
-        std::memcpy(payload, fill, fillCopy);
-        if (total <= cap)
+        GrainPlanes planes;
+        planes.fill = payload;
+        planes.fillRowBytes = _configInfo.discrete.sliceSizes[0];
+        if (planes.fillRowBytes == 0)
         {
-            std::memcpy(payload + fillBytes, key, keyBytes);
+            planes.fillRowBytes = util::v210RowBytes(_width);
         }
+        planes.keyRowBytes = _withAlpha ? util::alpha10RowBytes(_width) : 0;
+        std::size_t const rowBytes = planes.fillRowBytes + planes.keyRowBytes;
+        planes.rows = static_cast<std::uint32_t>(info.grainSize / rowBytes);
+        if (_withAlpha)
+        {
+            planes.key = payload + planes.fillRowBytes * planes.rows;
+        }
+        write(planes);
         info.flags = 0;
         info.validSlices = info.totalSlices;
-        status = ::mxlFlowWriterCommitGrain(_writer, &info);
-        return status;
+        return ::mxlFlowWriterCommitGrain(_writer, &info);
+    }
+
+    mxlStatus VideoWriter::writeFrameWithKey(std::uint64_t grainIndex, std::uint8_t const* fill, std::size_t fillBytes, std::uint8_t const* key,
+        std::size_t keyBytes)
+    {
+        // v210a layout: fill plane, then the 10-bit key plane. The key goes to
+        // the key plane's offset even when `fillBytes` is short of the fill
+        // plane (it used to follow the fill bytes).
+        return writeGrain(grainIndex, [&](GrainPlanes const& p) {
+            std::size_t const fillPlane = p.fillRowBytes * p.rows;
+            std::memcpy(p.fill, fill, std::min(fillBytes, fillPlane));
+            if (p.key != nullptr)
+            {
+                std::memcpy(p.key, key, std::min(keyBytes, p.keyRowBytes * p.rows));
+            }
+        });
     }
 
     mxlStatus VideoWriter::writePartial(std::uint64_t grainIndex, std::uint8_t const* frameData, std::size_t frameBytes, std::uint16_t validSlices)

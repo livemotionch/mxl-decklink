@@ -44,6 +44,8 @@ cmake --build build -j"$(nproc)"
 LD_LIBRARY_PATH=/opt/mxl/lib ./build/unit-tests
 # end-to-end smoke test (mock card + real MXL domain in /dev/shm)
 LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/smoke.sh build/mxl-decklink
+# fill+key input (mock key sub-device, checks the v210a key plane)
+LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/fillkey-smoke.sh build/mxl-decklink
 # BCP-007-03 node (only when the binary was built with MXL_DECKLINK_NMOS)
 LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/nmos-smoke.sh build/mxl-decklink
 ```

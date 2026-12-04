@@ -50,6 +50,12 @@ namespace mxldl::channel
         /// Outputs: CHx_READ_OFFSET_GRAINS in effect (capped at bring-up).
         std::atomic<int> readOffsetGrains{0};
         std::atomic<std::uint64_t> reconnects{0};
+        /// Fill+key inputs (§3.3): the key port delivers frames with signal in
+        /// the fill's format.
+        std::atomic<bool> keySignalLocked{false};
+        /// Fill+key inputs: fills written with a transparent key because their
+        /// key did not come.
+        std::atomic<std::uint64_t> keyMissing{0};
         std::atomic<std::uint64_t> grainsCommitted{0};
         /// Output only: DeckLink `GetBufferedAudioSampleFrameCount` (sample
         /// frames, not bytes). Zero on inputs / when not streaming.

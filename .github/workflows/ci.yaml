@@ -85,6 +85,9 @@ jobs:
       - name: Integration smoke test (mock DeckLink backend)
         run: LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/smoke.sh build/mxl-decklink
 
+      - name: Fill+key smoke test (mock key sub-device)
+        run: LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/fillkey-smoke.sh build/mxl-decklink
+
       - name: NMOS node smoke test (BCP-007-03)
         run: LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/nmos-smoke.sh build/mxl-decklink
 

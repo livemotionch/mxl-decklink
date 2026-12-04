@@ -247,6 +247,30 @@ namespace mxldl::config
                 fail(key("PIXEL_FORMAT") + ": 8BitYUV requires " + key("ALLOW_FORMAT_CONVERSION") + "=true (§3.3)");
             }
 
+            // Fill+key (§3.3). An empty value is unset (no key).
+            if (auto const v = env.get(key("KEY_SUBDEVICE_INDEX")))
+            {
+                if (ch.direction == Direction::Output)
+                {
+                    fail(key("KEY_SUBDEVICE_INDEX") + ": only input channels capture a key");
+                }
+                ch.keySubdeviceIndex = parseInt(key("KEY_SUBDEVICE_INDEX"), *v, 0, 7);
+            }
+            if (auto const v = env.get(key("KEY_PREMULTIPLIED")))
+            {
+                // Accepted on every channel; used by fill+key inputs only.
+                ch.keyPremultiplied = parseBool(key("KEY_PREMULTIPLIED"), *v);
+            }
+            if (ch.direction == Direction::Input && ch.pixelFormat == PixelFormat::YUVA10 && !ch.keySubdeviceIndex)
+            {
+                fail(key("PIXEL_FORMAT") + ": 10BitYUVA on an input needs " + key("KEY_SUBDEVICE_INDEX") +
+                     " (the sub-device that carries the key); without it the key plane would stay empty");
+            }
+            if (ch.keySubdeviceIndex && ch.pixelFormat == PixelFormat::YUV8)
+            {
+                fail(key("PIXEL_FORMAT") + ": a fill+key input captures 10-bit YUV on both ports; use 10BitYUV or 10BitYUVA");
+            }
+
             if (auto const v = env.get(key("VIDEO_ANC_ENABLE")))
             {
                 ch.ancEnable = parseBool(key("VIDEO_ANC_ENABLE"), *v);
@@ -569,6 +593,37 @@ namespace mxldl::config
                 {
                     fail("sub-device index " + std::to_string(ch.subdeviceIndex) + " used more than once for direction " +
                          directionName(ch.direction));
+                }
+            }
+
+            // §3.3 fill+key: the key sub-device belongs to its channel only.
+            for (auto const& ch : cfg.channels)
+            {
+                if (!ch.keySubdeviceIndex)
+                {
+                    continue;
+                }
+                auto const k = *ch.keySubdeviceIndex;
+                std::string const name = "CH" + std::to_string(ch.index) + "_KEY_SUBDEVICE_INDEX";
+                if (k == ch.subdeviceIndex)
+                {
+                    fail(name + ": the key sub-device " + std::to_string(k) + " must differ from the channel's own sub-device");
+                }
+                for (auto const& other : cfg.channels)
+                {
+                    if (other.index == ch.index)
+                    {
+                        continue;
+                    }
+                    if (other.subdeviceIndex == k)
+                    {
+                        fail(name + ": sub-device " + std::to_string(k) + " is also used by channel " + std::to_string(other.index) + " (" +
+                             directionName(other.direction) + ")");
+                    }
+                    if (other.keySubdeviceIndex && *other.keySubdeviceIndex == k)
+                    {
+                        fail(name + ": sub-device " + std::to_string(k) + " is also the key of channel " + std::to_string(other.index));
+                    }
                 }
             }
 

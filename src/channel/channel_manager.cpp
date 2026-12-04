@@ -40,7 +40,12 @@ namespace mxldl::channel
         auto& sub = _card.subDevice(static_cast<std::size_t>(entry.cfg.subdeviceIndex));
         if (entry.cfg.direction == config::Direction::Input)
         {
-            entry.input = std::make_unique<InputChannel>(_globalCfg, entry.cfg, sub, _domain, _metrics, idLabel);
+            dl::ISubDevice* keySub = nullptr;
+            if (entry.cfg.isFillKey() && static_cast<std::size_t>(*entry.cfg.keySubdeviceIndex) < _card.subDeviceCount())
+            {
+                keySub = &_card.subDevice(static_cast<std::size_t>(*entry.cfg.keySubdeviceIndex));
+            }
+            entry.input = std::make_unique<InputChannel>(_globalCfg, entry.cfg, sub, _domain, _metrics, idLabel, keySub);
             if (_runtimeFlows)
             {
                 entry.input->setRuntimeFlowsHandler(_runtimeFlows);
@@ -106,6 +111,19 @@ namespace mxldl::channel
         if (ch.direction == config::Direction::Output && !sub.info().supportsPlayback)
         {
             return "channel " + std::to_string(ch.index) + ": sub-device does not support playback";
+        }
+        if (ch.isFillKey())
+        {
+            auto const k = static_cast<std::size_t>(*ch.keySubdeviceIndex);
+            if (k >= _card.subDeviceCount())
+            {
+                return "channel " + std::to_string(ch.index) + ": key sub-device index " + std::to_string(k) + " does not exist on this card (" +
+                       std::to_string(_card.subDeviceCount()) + " sub-devices)";
+            }
+            if (!const_cast<dl::ICard&>(_card).subDevice(k).info().supportsCapture)
+            {
+                return "channel " + std::to_string(ch.index) + ": key sub-device does not support capture";
+            }
         }
         if (ch.isAutoMode() && !sub.info().supportsInputFormatDetection)
         {
@@ -256,6 +274,8 @@ namespace mxldl::channel
                 v.readOffsetGrains = status->readOffsetGrains.load();
                 v.sdiOutput = status->sdiOutput();
                 v.reconnects = status->reconnects.load();
+                v.keySignalLocked = status->keySignalLocked.load();
+                v.keyMissing = status->keyMissing.load();
                 v.grainsCommitted = status->grainsCommitted.load();
                 v.bufferedAudioFrames = status->bufferedAudioFrames.load();
                 v.bufferedVideoFrames = status->bufferedVideoFrames.load();

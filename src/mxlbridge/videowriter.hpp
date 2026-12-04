@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include <mxl/flow.h>
@@ -36,7 +37,24 @@ namespace mxldl::mxlbridge
         mxlStatus writeField(std::uint64_t grainIndex, std::uint8_t const* frameData, std::size_t frameRowBytes, std::uint32_t frameHeight,
             unsigned parity);
 
-        /// Writes fill+key planes for video/v210a flows.
+        /// The planes of an open grain: `rows` fill rows (v210) and, for
+        /// video/v210a, `rows` key rows after them (3 × 10-bit per 32-bit
+        /// word, util::alpha10RowBytes). A field grain has height / 2 rows.
+        struct GrainPlanes
+        {
+            std::uint8_t* fill = nullptr;
+            std::size_t fillRowBytes = 0;
+            std::uint8_t* key = nullptr; // nullptr for video/v210
+            std::size_t keyRowBytes = 0;
+            std::uint32_t rows = 0;
+        };
+
+        /// Opens the grain at `grainIndex`, lets `write` fill its planes in
+        /// place and commits it.
+        mxlStatus writeGrain(std::uint64_t grainIndex, std::function<void(GrainPlanes const&)> const& write);
+
+        /// Writes fill+key planes for video/v210a flows: `fillBytes` (the
+        /// whole fill plane) then `keyBytes` (the whole key plane).
         mxlStatus writeFrameWithKey(std::uint64_t grainIndex, std::uint8_t const* fill, std::size_t fillBytes, std::uint8_t const* key,
             std::size_t keyBytes);
 
@@ -69,6 +87,8 @@ namespace mxldl::mxlbridge
 
     private:
         Domain& _domain;
+        std::uint32_t _width = 0;
+        bool _withAlpha = false;
         mxlFlowWriter _writer = nullptr;
         mxlFlowConfigInfo _configInfo{};
         std::size_t _grainPayloadSize = 0;

@@ -102,6 +102,14 @@ namespace mxldl::config
         std::optional<VideoMode> videoMode; // resolved when not auto
         PixelFormat pixelFormat = PixelFormat::YUV10;
         bool allowFormatConversion = false;
+        /// Input channels: the sub-device that carries the key of a fill+key
+        /// pair (§3.3). Set: the channel captures both and writes one
+        /// video/v210a flow.
+        std::optional<int> keySubdeviceIndex;
+        /// Fill+key: the fill arrives premultiplied (shaped) by the key and
+        /// is un-premultiplied for MXL's straight v210a fill. Accepted and
+        /// ignored on any channel without a key sub-device.
+        bool keyPremultiplied = true;
         bool ancEnable = false;
         bool audioEnable = true;
         int audioChannelCount = 16; // DeckLink interleaved width
@@ -140,6 +148,12 @@ namespace mxldl::config
         [[nodiscard]] bool isAutoMode() const
         {
             return videoModeName == "auto";
+        }
+
+        /// An input that captures a fill+key pair into one video/v210a flow.
+        [[nodiscard]] bool isFillKey() const
+        {
+            return direction == Direction::Input && keySubdeviceIndex.has_value();
         }
 
         [[nodiscard]] int effectiveGrainCount() const;

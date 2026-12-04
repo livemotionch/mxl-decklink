@@ -180,6 +180,15 @@ The export document is `{"settings":{...}}` of the config file. It contains no s
 
 Settings are listed in `SPECIFICATION.md` §4. `CHx_SDI_LEVEL` (`A`, `B`, `driver`; default `A`) sets an output's 3G-SDI level before it starts: `A` is SMPTE Level A on a single link for HD modes (1080p50 then shows as 1080p50, not 1080i50, on receivers that read Level B as interlaced); `driver` keeps the Desktop Video setting. A card without Level A support keeps the driver's setting (log `sdi_level_not_set`). The effective level is in `/api/card` and `/statusz` (`sdi_output`). On the platform, set `NMOS_SEED`, `NMOS_TAGS`, `NMOS_REGISTRY_ADDRESS`, `NMOS_DNS_SD=false`, `MXL_OUTPUT_DOMAIN_DIR`, `MXL_DOMAIN_SCAN_PATH=/Volumes/mxl`, and `MXL_CLEANUP_ON_EXIT=true`. Leave `NMOS_HOST_ADDRESS` unset so the pod IP is announced.
 
+Fill+key input (SPECIFICATION §3.3): a CG sends fill and key on two ports of the card. One input channel captures both and writes one `video/v210a` flow (fill plane, then the 10-bit key plane), which the vision mixer keys with its alpha.
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `CHx_KEY_SUBDEVICE_INDEX` | Integer 0..7 | unset | Input channels only (an error on outputs). The sub-device that carries the key. Set: the channel is fill+key and its video flow (and NMOS flow and sender) is `video/v210a`. Empty is unset. It must differ from the channel's own sub-device and must not be used by any other channel, in either direction or as a key. |
+| `CHx_KEY_PREMULTIPLIED` | bool | `true` | The fill arrives premultiplied (shaped) by the key, as CasparCG and Viz send it. MXL v210a is straight fill, so it is un-premultiplied. `false`: the fill is copied as it is. Accepted and ignored on channels without a key sub-device. |
+
+`CHx_PIXEL_FORMAT=10BitYUVA` on an input needs `CHx_KEY_SUBDEVICE_INDEX`; without it the configuration is rejected. Both ports are captured as 10-bit YUV. The key plane is the key port's luma in video range (64 transparent, 940 opaque). A fill whose key does not come within one frame (key cable out, no key signal, a key in another format) is written with a transparent key, so the graphic disappears instead of showing a full-frame fill. These fills are counted in `mxl_decklink_key_missing_total`. Key lock is in `/api/status`, `/statusz` (`key_signal_locked`, `key_missing`), the web UI and the gauge `mxl_decklink_key_signal_lock`.
+
 
 The Blackmagic **DeckLink interface headers** are vendored under
 `third_party/decklink/` (the same Blackmagic-licensed copies GStreamer
@@ -341,12 +350,19 @@ counter band of the odd lines is mid grey, so the two fields of a frame can be
 told apart. `MOCK_PLAYBACK_FRAME_FILE=<path>` makes the mock output
 write every 25th frame it is given to that file, to check what an output
 plays.
+`MOCK_KEY_SUBDEVICES=1` (comma-separated indexes) makes those sub-devices
+send a key instead of bars, for a fill+key input: a moving opaque box, a
+half-transparent band and transparent elsewhere.
+`MOCK_KEY_LOSS_AFTER_FRAMES` / `MOCK_KEY_LOSS_DURATION_FRAMES` take the key's
+signal away.
 
 ```bash
 # unit tests
 LD_LIBRARY_PATH=/opt/mxl/lib ./build/unit-tests
 # end-to-end smoke test (mock card + real MXL domain in /dev/shm)
 LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/smoke.sh build/mxl-decklink
+# fill+key input (mock key sub-device, checks the v210a key plane)
+LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/fillkey-smoke.sh build/mxl-decklink
 # BCP-007-03 node (binary built with -DMXL_DECKLINK_NMOS=ON)
 LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/nmos-smoke.sh build/mxl-decklink
 ```

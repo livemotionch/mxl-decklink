@@ -112,6 +112,7 @@ add_library(mxl-decklink-core STATIC
     src/util/logging.cpp
     src/util/taiclock.cpp
     src/util/v210.cpp
+    src/util/fillkey.cpp
     src/util/interlace.cpp
     src/util/audioconv.cpp
     src/util/anc.cpp
@@ -134,6 +135,7 @@ add_library(mxl-decklink-core STATIC
     src/decklink/sdk/sdkbackend.cpp
     src/decklink/mock/mockbackend.cpp
     src/channel/input_channel.cpp
+    src/channel/fillkey_pairer.cpp
     src/channel/output_channel.cpp
     src/channel/channel_manager.cpp
     src/ops/metrics.cpp
@@ -209,6 +211,7 @@ if(MXL_DECKLINK_BUILD_TESTS)
         tests/unit/test_flow_reopen.cpp
         tests/unit/test_interlace.cpp
         tests/unit/test_diagnose.cpp
+        tests/unit/test_fillkey.cpp
     )
     target_link_libraries(unit-tests PRIVATE mxl-decklink-core)
     add_test(NAME unit-tests COMMAND unit-tests)

@@ -90,7 +90,10 @@ namespace mxldl::nmosnode
 
         nmos::media_type videoMedia(config::ChannelConfig const& ch)
         {
-            return ch.pixelFormat == config::PixelFormat::YUVA10 ? nmos::media_types::video_v210a : nmos::media_types::video_v210;
+            // Inputs: v210a exactly when the channel captures fill+key (§3.3).
+            // Outputs keep following CHx_PIXEL_FORMAT.
+            bool const withAlpha = ch.direction == config::Direction::Input ? ch.isFillKey() : ch.pixelFormat == config::PixelFormat::YUVA10;
+            return withAlpha ? nmos::media_types::video_v210a : nmos::media_types::video_v210;
         }
 
         config::VideoMode nominalMode(config::ChannelConfig const& ch)

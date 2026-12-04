@@ -10,6 +10,13 @@
 //   MOCK_SIGNAL_LOSS_DURATION_FRAMES how long the outage lasts (default 50)
 //   MOCK_FORMAT_CHANGE_AFTER_FRAMES  frames until a format change to
 //                                    MOCK_FORMAT_CHANGE_MODE (default HD720p50)
+//   MOCK_KEY_SUBDEVICES              comma-separated sub-device indexes
+//                                    whose capture is a key (fill+key,
+//                                    §3.3) instead of bars: see renderKey
+//   MOCK_KEY_LOSS_AFTER_FRAMES       key sub-devices: frames until the key
+//                                    has no signal (the MOCK_SIGNAL_LOSS_*
+//                                    options do not apply to them)
+//   MOCK_KEY_LOSS_DURATION_FRAMES    how long (default 50)
 //   MOCK_PLAYBACK_FRAME_FILE         playback writes every 25th scheduled
 //                                    frame's bytes to this file (replaced
 //                                    atomically), so a lab run can check
@@ -47,6 +54,9 @@ namespace mxldl::dl
             std::int64_t formatChangeAfterFrames = -1;
             std::string formatChangeMode = "HD720p50";
             std::string playbackFrameFile;
+            std::vector<int> keySubDevices;
+            std::int64_t keyLossAfterFrames = -1;
+            std::int64_t keyLossDurationFrames = 50;
         };
 
         MockOptions readOptions(config::EnvReader const& env)
@@ -72,6 +82,26 @@ namespace mxldl::dl
             {
                 opt.playbackFrameFile = *v;
             }
+            if (auto const v = env("MOCK_KEY_SUBDEVICES"); v && !v->empty())
+            {
+                std::size_t pos = 0;
+                while (pos <= v->size())
+                {
+                    auto const comma = v->find(',', pos);
+                    auto const item = v->substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                    if (!item.empty())
+                    {
+                        opt.keySubDevices.push_back(std::stoi(item));
+                    }
+                    if (comma == std::string::npos)
+                    {
+                        break;
+                    }
+                    pos = comma + 1;
+                }
+            }
+            opt.keyLossAfterFrames = readInt("MOCK_KEY_LOSS_AFTER_FRAMES", -1);
+            opt.keyLossDurationFrames = readInt("MOCK_KEY_LOSS_DURATION_FRAMES", 50);
             return opt;
         }
 
@@ -155,6 +185,43 @@ namespace mxldl::dl
             }
         }
 
+        /// A key (fill+key, §3.3) in v210, luma = key, chroma 512: a box of a
+        /// quarter of the width over rows height/4 .. height/2 (luma 940,
+        /// opaque) that moves 8 pixels right per frame (x = 8 × counter
+        /// modulo width − box), a band over rows 3 height/4 .. 7 height/8
+        /// at 502 (α = 0.5), and 64 (transparent) elsewhere.
+        void renderKey(std::vector<std::uint8_t>& frame, std::uint32_t width, std::uint32_t height, std::size_t rowBytes, std::uint64_t counter)
+        {
+            frame.assign(rowBytes * height, 0);
+            std::uint32_t const boxW = width / 4;
+            std::uint32_t const boxX = static_cast<std::uint32_t>((counter * 8) % (width - boxW));
+            std::vector<std::uint16_t> components(static_cast<std::size_t>(width) * 2 + 6, 512);
+            for (std::uint32_t y = 0; y < height; ++y)
+            {
+                bool const boxRow = y >= height / 4 && y < height / 2;
+                bool const bandRow = y >= height * 3 / 4 && y < height * 7 / 8;
+                for (std::uint32_t x = 0; x < width; ++x)
+                {
+                    std::uint16_t luma = 64;
+                    if (bandRow)
+                    {
+                        luma = 502;
+                    }
+                    else if (boxRow && x >= boxX && x < boxX + boxW)
+                    {
+                        luma = 940;
+                    }
+                    components[2 * x + 1] = luma; // Cb Y Cr Y ...
+                }
+                auto* row = frame.data() + static_cast<std::size_t>(y) * rowBytes;
+                for (std::uint32_t c = 0, w = 0; c < width * 2; c += 3, ++w)
+                {
+                    std::uint32_t const word = (components[c] & 0x3ffU) | ((components[c + 1] & 0x3ffU) << 10) | ((components[c + 2] & 0x3ffU) << 20);
+                    std::memcpy(row + static_cast<std::size_t>(w) * 4, &word, 4);
+                }
+            }
+        }
+
         /// Live status shared between a sub-device and its active capture
         /// session so the Card tab shows real values for the mock too.
         struct MockSharedStatus
@@ -173,10 +240,17 @@ namespace mxldl::dl
         class MockCaptureSession final : public ICaptureSession
         {
         public:
-            MockCaptureSession(MockOptions options, std::shared_ptr<MockSharedStatus> shared)
+            MockCaptureSession(MockOptions options, std::shared_ptr<MockSharedStatus> shared, bool keySource)
                 : _options(std::move(options))
                 , _shared(std::move(shared))
-            {}
+                , _keySource(keySource)
+            {
+                if (_keySource)
+                {
+                    _options.signalLossAfterFrames = _options.keyLossAfterFrames;
+                    _options.signalLossDurationFrames = _options.keyLossDurationFrames;
+                }
+            }
 
             ~MockCaptureSession() override
             {
@@ -263,6 +337,7 @@ namespace mxldl::dl
             {
                 util::setThreadName("mock-capture");
                 std::uint64_t frameCounter = 0;
+                std::uint64_t lastEdge = 0;
                 std::vector<std::uint8_t> videoFrame;
                 std::vector<std::int32_t> audio32;
                 std::vector<std::int16_t> audio16;
@@ -284,6 +359,12 @@ namespace mxldl::dl
                     std::uint64_t const now = util::taiNowNs();
                     std::uint64_t const nextEdge = (now / frameDurNs + 1) * frameDurNs;
                     std::uint64_t const sleepNs = nextEdge - now;
+                    if (lastEdge != 0 && nextEdge - lastEdge > frameDurNs)
+                    {
+                        // The previous frame's callback ran past this edge.
+                        log::debug("mock_capture_frame_skipped", {{"frames", (nextEdge - lastEdge) / frameDurNs - 1}, {"key", _keySource}});
+                    }
+                    lastEdge = nextEdge;
                     std::this_thread::sleep_for(std::chrono::nanoseconds(sleepNs));
                     if (!_running.load())
                     {
@@ -333,6 +414,10 @@ namespace mxldl::dl
                         if (_params.pixelFormat == config::PixelFormat::YUV8)
                         {
                             videoFrame.assign(rowBytes * mode.height, 0x80);
+                        }
+                        else if (_keySource)
+                        {
+                            renderKey(videoFrame, mode.width, mode.height, rowBytes, frameCounter);
                         }
                         else
                         {
@@ -408,6 +493,7 @@ namespace mxldl::dl
 
             MockOptions _options;
             std::shared_ptr<MockSharedStatus> _shared;
+            bool _keySource = false;
             Params _params;
             CaptureCallbacks _callbacks;
             std::atomic<bool> _running{false};
@@ -587,6 +673,10 @@ namespace mxldl::dl
                 : _options(std::move(options))
                 , _shared(std::make_shared<MockSharedStatus>())
             {
+                for (int const k : _options.keySubDevices)
+                {
+                    _keySource = _keySource || k == index;
+                }
                 _info.persistentId = 0xa1b2c3d4;
                 _info.deviceGroupId = 0xa1b2c3d4;
                 _info.displayName = "Mock DeckLink (" + std::to_string(index + 1) + ")";
@@ -656,7 +746,7 @@ namespace mxldl::dl
 
             std::unique_ptr<ICaptureSession> openCapture() override
             {
-                return std::make_unique<MockCaptureSession>(_options, _shared);
+                return std::make_unique<MockCaptureSession>(_options, _shared, _keySource);
             }
 
             std::unique_ptr<IPlaybackSession> openPlayback() override
@@ -667,6 +757,7 @@ namespace mxldl::dl
         private:
             MockOptions _options;
             std::shared_ptr<MockSharedStatus> _shared;
+            bool _keySource = false;
             SubDeviceInfo _info;
         };
 

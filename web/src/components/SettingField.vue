@@ -10,7 +10,7 @@ const props = defineProps({
   source: { type: String, default: "default" }, // default/file/env
   editable: { type: Boolean, default: true }, // false when no config file
   required: { type: Boolean, default: false }, // hide the "(unset)" choice
-  subdeviceCount: { type: Number, default: 0 }, // for SUBDEVICE_INDEX
+  subdeviceCount: { type: Number, default: 0 }, // for SUBDEVICE_INDEX and KEY_SUBDEVICE_INDEX
 });
 const model = defineModel({ type: String, default: "" });
 
@@ -21,18 +21,22 @@ const fieldKey = computed(() => {
   const m = props.displayKey.match(/^CH\d+_(?:AF\d+_)?(.+)$/);
   return m ? m[1] : props.displayKey;
 });
+const isSubdevice = computed(() => props.meta?.key === "SUBDEVICE_INDEX" || props.meta?.key === "KEY_SUBDEVICE_INDEX");
 const isSelect = computed(
-  () => props.meta && (props.meta.type === "enum" || props.meta.type === "bool" || props.meta.key === "SUBDEVICE_INDEX")
+  () => props.meta && (props.meta.type === "enum" || props.meta.type === "bool" || isSubdevice.value)
 );
 const options = computed(() => {
   if (!props.meta) return [];
-  if (props.meta.key === "SUBDEVICE_INDEX") {
+  if (isSubdevice.value) {
     return [...Array(props.subdeviceCount || 8).keys()].map((i) => ({ value: String(i), label: `sub-device ${i}` }));
   }
   const opts = props.meta.type === "bool" ? ["true", "false"] : props.meta.options;
   return opts.map((o) => ({ value: o, label: o }));
 });
-const unsetLabel = computed(() => (props.meta?.default ? `(default: ${props.meta.default})` : "(unset)"));
+const unsetLabel = computed(() => {
+  if (props.meta?.key === "KEY_SUBDEVICE_INDEX") return "(none: no key)";
+  return props.meta?.default ? `(default: ${props.meta.default})` : "(unset)";
+});
 </script>
 
 <template>

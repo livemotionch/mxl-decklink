@@ -8,10 +8,12 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "channel/fillkey_pairer.hpp"
 #include "channel/state.hpp"
 #include "config/config.hpp"
 #include "decklink/device.hpp"
@@ -27,8 +29,10 @@ namespace mxldl::channel
     class InputChannel
     {
     public:
+        /// `keySubDevice`: the sub-device of the key for a fill+key channel
+        /// (§3.3), else nullptr.
         InputChannel(config::Config const& globalCfg, config::ChannelConfig const& chCfg, dl::ISubDevice& subDevice, mxlbridge::Domain& domain,
-            ops::Registry& metrics, std::string cardIdLabel);
+            ops::Registry& metrics, std::string cardIdLabel, dl::ISubDevice* keySubDevice = nullptr);
         ~InputChannel();
 
         InputChannel(InputChannel const&) = delete;
@@ -78,6 +82,14 @@ namespace mxldl::channel
         void handleFormatChange(dl::FormatChange const& fc);
         void performFormatChange();
         std::uint64_t frameTimestampTai(dl::VideoFrameView const& video);
+        // Fill+key (§3.3).
+        bool openKeyCapture();
+        void closeKeyCapture();
+        void handleKeyFrame(dl::VideoFrameView const& video);
+        /// Writes one fill with its key (nullptr: none came). Runs on the fill
+        /// or the key capture thread, which holds _writerMutex shared.
+        void composeFillKey(FillKeyPairer::Fill const& fill, FillKeyPairer::Key const* key);
+
         void createWriters(config::VideoMode const& mode, util::Uuid const& videoId, std::vector<util::Uuid> const& audioIds,
             std::optional<util::Uuid> const& ancId);
         void destroyWriters();
@@ -91,15 +103,30 @@ namespace mxldl::channel
         Status _status;
         std::unique_ptr<dl::ICaptureSession> _capture;
 
-        // Writers guarded by _writerMutex against the format-change path; the
-        // hot path takes it uncontended (try_lock) — see handleFrame.
-        std::mutex _writerMutex;
+        // Writers guarded by _writerMutex against the format-change path
+        // (exclusive); the hot paths (fill and key capture) take it shared
+        // with try_lock and never wait — see handleFrame.
+        std::shared_mutex _writerMutex;
         std::unique_ptr<mxlbridge::VideoWriter> _videoWriter;
         std::vector<AudioFlowWriter> _audioFlows;
         std::unique_ptr<mxlbridge::AncWriter> _ancWriter;
         std::atomic<bool> _writersValid{false};
 
         config::VideoMode _currentMode{};
+        // The writers' mode, set with them (under _writerMutex exclusive).
+        bool _writerInterlaced = false;
+        bool _writerBottomFieldFirst = false;
+
+        // Fill+key (§3.3): the key capture, the pairing of its frames with the
+        // fill's, and a packed transparent key row (alpha 64).
+        dl::ISubDevice* _keySubDevice = nullptr;
+        std::unique_ptr<dl::ICaptureSession> _keyCapture;
+        std::unique_ptr<FillKeyPairer> _pairer;
+        std::vector<std::uint8_t> _transparentKeyRow;
+        std::atomic<std::uint64_t> _lastKeyFrameNs{0};
+        std::atomic<std::uint32_t> _keyExpectWidth{0}; // the fill's format
+        std::atomic<std::uint32_t> _keyExpectHeight{0};
+        std::uint64_t _keyRetryAtNs = 0;
         util::HardwareClockCalibrator _hwCalibrator;
         std::atomic<bool> _useHardwareTimestamps{false};
 
@@ -135,6 +162,8 @@ namespace mxldl::channel
         ops::Gauge* _signalLockGauge = nullptr;
         ops::Gauge* _headIndexGauge = nullptr;
         ops::Gauge* _flowWriterActive = nullptr;
+        ops::Counter* _keyMissingTotal = nullptr; // fill+key only
+        ops::Gauge* _keyLockGauge = nullptr; // fill+key only
         ops::Histogram* _commitLatency = nullptr;
         ops::Histogram* _callbackDuration = nullptr;
 
