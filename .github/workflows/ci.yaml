@@ -91,5 +91,11 @@ jobs:
       - name: NMOS node smoke test (BCP-007-03)
         run: LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/nmos-smoke.sh build/mxl-decklink
 
+      - name: Output audio from several flows (IS-04 receivers, IS-08 map, mock media)
+        run: LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/output-audio-smoke.sh build/mxl-decklink
+
+      - name: AMWA IS-08-01 conformance (nmos-testing)
+        run: LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/is08-conformance.sh build/mxl-decklink
+
       - name: Platform lifecycle (ready, deregister, domain cleanup)
         run: LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/platform-lifecycle.sh build/mxl-decklink

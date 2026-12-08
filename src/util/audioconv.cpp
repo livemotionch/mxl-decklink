@@ -106,6 +106,57 @@ namespace mxldl::util
         }
     }
 
+    namespace
+    {
+        template<typename SampleT>
+        void interleaveFromFloatRouted(mxlWrappedMultiBufferSlice const& src, std::size_t sampleFrames, std::span<int const> sourceOf, SampleT* dst,
+            float scale)
+        {
+            std::size_t const deckLinkChannels = sourceOf.size();
+            for (std::size_t dlChan = 0; dlChan < deckLinkChannels; ++dlChan)
+            {
+                int const flowChan = sourceOf[dlChan];
+                if (flowChan < 0)
+                {
+                    continue;
+                }
+                if (static_cast<std::size_t>(flowChan) >= src.count)
+                {
+                    for (std::size_t frame = 0; frame < sampleFrames; ++frame)
+                    {
+                        dst[frame * deckLinkChannels + dlChan] = 0;
+                    }
+                    continue;
+                }
+                std::size_t frame = 0;
+                for (auto const& fragment : src.base.fragments)
+                {
+                    if (fragment.size == 0)
+                    {
+                        continue;
+                    }
+                    auto const* in = reinterpret_cast<float const*>(static_cast<std::uint8_t const*>(fragment.pointer) +
+                                                                    static_cast<std::size_t>(flowChan) * src.stride);
+                    std::size_t const fragSamples = fragment.size / sizeof(float);
+                    for (std::size_t i = 0; i < fragSamples && frame < sampleFrames; ++i, ++frame)
+                    {
+                        dst[frame * deckLinkChannels + dlChan] = clampedFromFloat<SampleT>(in[i] * scale);
+                    }
+                }
+            }
+        }
+    }
+
+    void interleaveFloatToInt32Routed(mxlWrappedMultiBufferSlice const& src, std::size_t sampleFrames, std::span<int const> sourceOf, std::int32_t* dst)
+    {
+        interleaveFromFloatRouted(src, sampleFrames, sourceOf, dst, 2147483648.0f);
+    }
+
+    void interleaveFloatToInt16Routed(mxlWrappedMultiBufferSlice const& src, std::size_t sampleFrames, std::span<int const> sourceOf, std::int16_t* dst)
+    {
+        interleaveFromFloatRouted(src, sampleFrames, sourceOf, dst, 32768.0f);
+    }
+
     void deinterleaveInt32ToFloat(std::int32_t const* src, std::size_t sampleFrames, std::size_t channelCount,
         mxlMutableWrappedMultiBufferSlice const& dst)
     {

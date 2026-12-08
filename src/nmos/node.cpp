@@ -21,6 +21,7 @@
 
 #include "nmos/activation_mode.h"
 #include "nmos/capabilities.h"
+#include "nmos/channelmapping_resources.h"
 #include "nmos/channels.h"
 #include "nmos/colorspace.h"
 #include "nmos/clock_name.h"
@@ -201,6 +202,66 @@ namespace mxldl::nmosnode
             return caps;
         }
 
+        /// §3.4.1: receivers 2..N of an output's audio carry
+        /// urn:x-livemotion:audio-flow = ["<n>"] (1-based).
+        constexpr char const* kAudioFlowTag = "urn:x-livemotion:audio-flow";
+
+        void tagAudioFlow(nmos::resource& resource, int number)
+        {
+            if (!resource.data.has_field(nmos::fields::tags) || !resource.data.at(nmos::fields::tags).is_object())
+            {
+                resource.data[nmos::fields::tags] = web::json::value::object();
+            }
+            web::json::value values = web::json::value::array();
+            web::json::push_back(values, web::json::value::string(us(std::to_string(number))));
+            resource.data[nmos::fields::tags][us(kAudioFlowTag)] = std::move(values);
+        }
+
+        /// The receiver label of an output's audio receiver `audioIndex`:
+        /// the first keeps "<output> Audio", the others "<output> Audio <n>".
+        std::string audioReceiverLabel(config::ChannelConfig const& ch, int audioIndex)
+        {
+            return audioIndex == 0 ? ch.label + " Audio" : ch.label + " Audio " + std::to_string(audioIndex + 1);
+        }
+
+        std::vector<utility::string_t> channelLabels(int count)
+        {
+            std::vector<utility::string_t> out;
+            for (int k = 1; k <= count; ++k)
+            {
+                out.push_back(us("Ch " + std::to_string(k)));
+            }
+            return out;
+        }
+
+        /// The /map/active of an IS-08 output as one entry per channel.
+        nmosroute::ChannelMap readActiveMap(nmos::resource const& output)
+        {
+            nmosroute::ChannelMap out;
+            auto const& io = nmos::fields::endpoint_io(output.data);
+            auto const count = io.at(U("channels")).size();
+            auto const& map = nmos::fields::map(nmos::fields::endpoint_active(output.data));
+            for (std::size_t k = 0; k < count; ++k)
+            {
+                auto const key = us(std::to_string(k));
+                if (!map.has_field(key))
+                {
+                    out.push_back(std::nullopt);
+                    continue;
+                }
+                auto const& entry = map.at(key);
+                auto const& input = nmos::fields::input(entry);
+                auto const& index = nmos::fields::channel_index(entry);
+                if (input.is_null() || !index.is_integer())
+                {
+                    out.push_back(std::nullopt);
+                    continue;
+                }
+                out.push_back(nmosroute::ChannelMapEntry{su(input.as_string()), index.as_integer()});
+            }
+            return out;
+        }
+
         bool legActive(nmosroute::Leg const& leg, config::ChannelConfig const& ch)
         {
             if (leg.kind == nmosroute::LegKind::Video)
@@ -261,6 +322,9 @@ namespace mxldl::nmosnode
         {
             nmosroute::Activation activation;
             std::optional<std::string> peerId; // sender_id / receiver_id in /active
+            /// IS-08 activation (§3.4.1) instead of IS-05: the output's id
+            /// and its new active map.
+            std::optional<std::pair<std::string, nmosroute::ChannelMap>> channelMap;
         };
         std::mutex jobMu;
         std::condition_variable jobCv;
@@ -567,19 +631,13 @@ namespace mxldl::nmosnode
                     }
                     else if (leg.kind == nmosroute::LegKind::Audio)
                     {
-                        int count = 2;
-                        for (auto const& af : ch->audioFlows)
-                        {
-                            if (af.index == leg.audioIndex)
-                            {
-                                count = af.channelCount;
-                            }
-                        }
                         receiver = nmos::make_receiver(us(leg.id), us(deviceId), nmos::transports::mxl, {}, nmos::formats::audio, {nmos::media_types::audio_float32},
                             model.settings);
                         web::json::value set = web::json::value::object();
                         set[U("urn:x-nmos:cap:format:media_type")] = nmos::make_caps_string_constraint({nmos::media_types::audio_float32.name});
-                        set[U("urn:x-nmos:cap:format:channel_count")] = nmos::make_caps_integer_constraint({static_cast<int64_t>(count)});
+                        // §3.4.1: any flow of 1–64 channels; the channel map picks what the output embeds.
+                        set[U("urn:x-nmos:cap:format:channel_count")] =
+                            nmos::make_caps_integer_constraint({}, 1, static_cast<int64_t>(config::kOutputAudioInputChannels));
                         set[U("urn:x-nmos:cap:format:sample_rate")] = nmos::make_caps_rational_constraint({nmos::rational{48000, 1}});
                         set[U("urn:x-nmos:cap:format:sample_depth")] = nmos::make_caps_integer_constraint({int64_t{32}});
                         receiver.data[U("caps")] = capsWith(std::move(set), nmos::media_types::audio_float32.name);
@@ -593,8 +651,12 @@ namespace mxldl::nmosnode
                         receiver.data[U("caps")] = capsWith(std::move(set), nmos::media_types::video_smpte291.name);
                     }
                     auto const role = leg.kind == nmosroute::LegKind::Video ? "Video" : leg.kind == nmosroute::LegKind::Audio ? "Audio" : "Data";
-                    setLabel(receiver, ch->label + " " + role, "MXL receiver");
+                    setLabel(receiver, leg.kind == nmosroute::LegKind::Audio ? audioReceiverLabel(*ch, leg.audioIndex) : ch->label + " " + role, "MXL receiver");
                     tagGroup(receiver, group, role);
+                    if (leg.kind == nmosroute::LegKind::Audio && leg.audioIndex > 0)
+                    {
+                        tagAudioFlow(receiver, leg.audioIndex + 1);
+                    }
                     receiver.data[U("version")] = value::string(nmos::make_version());
                     restoreSubscription(receiver, leg);
                     insert(model, model.node_resources, std::move(receiver));
@@ -622,7 +684,45 @@ namespace mxldl::nmosnode
                     insert(model, model.connection_resources, std::move(connection));
                 }
             }
+            buildChannelMapping(model);
             model.notify();
+        }
+
+        /// §3.4.1 IS-08: one input per audio receiver of an output, one
+        /// output per output channel, its /map/active the channel map in
+        /// effect (restored, or the CHx_AFn_MAP default).
+        void buildChannelMapping(nmos::node_model& model)
+        {
+            for (auto const& ch : cfg.channels)
+            {
+                if (ch.direction != config::Direction::Output || !ch.audioEnable)
+                {
+                    continue;
+                }
+                std::vector<nmos::channelmapping_id> routable;
+                for (auto const& leg : legs)
+                {
+                    if (leg.sender || leg.kind != nmosroute::LegKind::Audio || leg.channelIndex != ch.index)
+                    {
+                        continue;
+                    }
+                    auto const inputId = us(nmosroute::channelMapInputId(ch.index, leg.audioIndex));
+                    routable.push_back(inputId);
+                    auto input = nmos::make_channelmapping_input(inputId, us(audioReceiverLabel(ch, leg.audioIndex)),
+                        us("Audio receiver " + std::to_string(leg.audioIndex + 1) + " of output " + ch.label), {us(leg.id), nmos::types::receiver},
+                        channelLabels(config::kOutputAudioInputChannels), true, 1);
+                    insert(model, model.channelmapping_resources, std::move(input));
+                }
+                routable.push_back({}); // null: a channel may be unrouted (silence)
+                std::vector<std::pair<nmos::channelmapping_id, uint32_t>> active;
+                for (auto const& entry : nmosroute::channelMapOf(ch))
+                {
+                    active.emplace_back(entry ? us(entry->input) : utility::string_t{}, entry ? static_cast<uint32_t>(entry->channelIndex) : 0U);
+                }
+                auto output = nmos::make_channelmapping_output(us(nmosroute::channelMapOutputId(ch.index)), us(ch.label), us("SDI output " + ch.label),
+                    nmos::id{}, channelLabels(ch.audioChannelCount), routable, active);
+                insert(model, model.channelmapping_resources, std::move(output));
+            }
         }
 
         void onRuntimeFlows(int channelIndex, channel::InputChannel::RuntimeFlows const& flows)
@@ -751,6 +851,11 @@ namespace mxldl::nmosnode
                     job = std::move(jobs.front());
                     jobs.pop();
                 }
+                if (job.channelMap)
+                {
+                    applyChannelMapJob(job.channelMap->first, job.channelMap->second);
+                    continue;
+                }
                 auto cfgs = channels.channelConfigs();
                 auto known = knownDomains();
                 if (job.activation.masterEnable &&
@@ -807,9 +912,54 @@ namespace mxldl::nmosnode
         {
             {
                 std::lock_guard const lock{jobMu};
-                jobs.push(Job{std::move(activation), std::move(peerId)});
+                jobs.push(Job{std::move(activation), std::move(peerId), std::nullopt});
             }
             jobCv.notify_one();
+        }
+
+        void enqueueChannelMap(std::string outputId, nmosroute::ChannelMap map)
+        {
+            {
+                std::lock_guard const lock{jobMu};
+                jobs.push(Job{{}, std::nullopt, std::make_pair(std::move(outputId), std::move(map))});
+            }
+            jobCv.notify_one();
+        }
+
+        /// §3.4.1: an IS-08 activation plays from the next audio block (the
+        /// channel manager applies it live) and is saved for the next start.
+        void applyChannelMapJob(std::string const& outputId, nmosroute::ChannelMap const& map)
+        {
+            auto cfgs = channels.channelConfigs();
+            auto it = std::find_if(cfgs.begin(), cfgs.end(), [&](config::ChannelConfig const& ch) {
+                return ch.direction == config::Direction::Output && nmosroute::channelMapOutputId(ch.index) == outputId;
+            });
+            if (it == cfgs.end())
+            {
+                log::error("channel_map_rejected", {{"output", outputId}, {"details", "no such output"}});
+                return;
+            }
+            if (auto const err = nmosroute::applyChannelMap(*it, map))
+            {
+                log::error("channel_map_rejected", {{"output", outputId}, {"details", *err}});
+                return;
+            }
+            auto const applied = channels.applyChannels(cfgs);
+            if (auto const err = std::get_if<std::string>(&applied))
+            {
+                log::error("channel_map_apply_failed", {{"output", outputId}, {"details", *err}});
+                return;
+            }
+            std::size_t routed = 0;
+            for (auto const& entry : map)
+            {
+                routed += entry ? 1 : 0;
+            }
+            log::info("channel_map_applied", {{"output", outputId}, {"channels", static_cast<std::uint64_t>(map.size())}, {"routed", static_cast<std::uint64_t>(routed)}});
+            if (routes && routes->saveChannelMap(outputId, map))
+            {
+                log::info("channel_map_saved", {{"output", outputId}, {"path", routes->path()}});
+            }
         }
 
         /// §7.7: remember an accepted activation for the next start.
@@ -862,11 +1012,30 @@ namespace mxldl::nmosnode
             routes = std::make_unique<nmosroute::RouteState>(nmosroute::routeStatePath(cfg));
             routes->load();
             auto const saved = routes->all();
-            if (saved.empty())
+            auto const maps = routes->channelMaps();
+            if (saved.empty() && maps.empty())
             {
                 return;
             }
             auto cfgs = channels.channelConfigs();
+            // §3.4.1: the saved channel maps, before the channels start.
+            for (auto const& [outputId, map] : maps)
+            {
+                auto it = std::find_if(cfgs.begin(), cfgs.end(), [&](config::ChannelConfig const& ch) {
+                    return ch.direction == config::Direction::Output && nmosroute::channelMapOutputId(ch.index) == outputId;
+                });
+                if (it == cfgs.end())
+                {
+                    log::warn("channel_map_restore_skipped", {{"output", outputId}, {"reason", "no such output"}});
+                    continue;
+                }
+                if (auto const err = nmosroute::applyChannelMap(*it, map))
+                {
+                    log::warn("channel_map_restore_skipped", {{"output", outputId}, {"reason", *err}});
+                    continue;
+                }
+                log::info("channel_map_restored", {{"output", outputId}});
+            }
             auto const outcomes = nmosroute::restoreActivations(cfgs, legs, saved, knownDomains(), primaryDomainId, primaryDomainPath);
             for (auto const& o : outcomes)
             {
@@ -1072,6 +1241,21 @@ namespace mxldl::nmosnode
                                                   return;
                                               }
                                               enqueue(readActivation(connection), readPeer(connection));
+                                          })
+                                          .on_channelmapping_activated([this](nmos::resource const& output) {
+                                              // Called with the model locked: hand the map to the worker.
+                                              if (!accept.load())
+                                              {
+                                                  return;
+                                              }
+                                              try
+                                              {
+                                                  enqueueChannelMap(su(nmos::fields::channelmapping_id(output.data)), readActiveMap(output));
+                                              }
+                                              catch (std::exception const& e)
+                                              {
+                                                  log::error("channel_map_rejected", {{"details", e.what()}});
+                                              }
                                           });
 
                 auto server = nmos::experimental::make_node_server(nodeModel, implementation, logModel, gate);

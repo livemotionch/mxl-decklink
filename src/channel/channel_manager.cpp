@@ -27,7 +27,7 @@ namespace mxldl::channel
     {
         for (auto const& ch : cfg.channels)
         {
-            _entries.emplace(ch.index, Entry{ch, nullptr, nullptr, makeAv(ch)});
+            _entries.emplace(ch.index, Entry{ch, nullptr, nullptr, makeAv(ch), std::make_shared<AudioMapControl>(config::effectiveAudioMap(ch))});
         }
     }
 
@@ -61,7 +61,7 @@ namespace mxldl::channel
         }
         else
         {
-            entry.output = std::make_unique<OutputChannel>(_globalCfg, entry.cfg, sub, _domain, _metrics, idLabel, entry.av);
+            entry.output = std::make_unique<OutputChannel>(_globalCfg, entry.cfg, sub, _domain, _metrics, idLabel, entry.av, entry.audioMap);
             entry.output->start();
         }
     }
@@ -181,7 +181,7 @@ namespace mxldl::channel
             auto const it = _entries.find(ch.index);
             if (it == _entries.end())
             {
-                auto& entry = _entries.emplace(ch.index, Entry{ch, nullptr, nullptr, makeAv(ch)}).first->second;
+                auto& entry = _entries.emplace(ch.index, Entry{ch, nullptr, nullptr, makeAv(ch), std::make_shared<AudioMapControl>(config::effectiveAudioMap(ch))}).first->second;
                 if (_started)
                 {
                     startEntry(entry);
@@ -189,18 +189,34 @@ namespace mxldl::channel
                 log::info("channel_added", {{"channel_index", ch.index}, {"channel_label", ch.label}});
                 result.added.push_back(ch.index);
             }
-            else if (!(it->second.cfg == ch) && it->second.cfg.sameExceptAvDelay(ch))
+            else if (!(it->second.cfg == ch) && it->second.cfg.sameExceptLive(ch))
             {
-                // Only the A/V delays changed (§3.11): applied live, no restart.
-                it->second.cfg = ch;
-                it->second.av->request(AvDelayMs{ch.avVideoDelayMs, ch.avAudioDelayMs});
-                log::info("channel_av_delay_changed",
-                    {
-                        {"channel_index", ch.index},
-                        {"channel_label", ch.label},
-                        {"video_delay_ms", ch.avVideoDelayMs},
-                        {"audio_delay_ms", ch.avAudioDelayMs},
-                    });
+                // Only what applies live changed, no restart: the A/V delays
+                // (§3.11), an output's channel map and its audio receivers'
+                // routes (§3.4.1).
+                auto& entry = it->second;
+                if (entry.cfg.avVideoDelayMs != ch.avVideoDelayMs || entry.cfg.avAudioDelayMs != ch.avAudioDelayMs)
+                {
+                    entry.av->request(AvDelayMs{ch.avVideoDelayMs, ch.avAudioDelayMs});
+                    log::info("channel_av_delay_changed",
+                        {
+                            {"channel_index", ch.index},
+                            {"channel_label", ch.label},
+                            {"video_delay_ms", ch.avVideoDelayMs},
+                            {"audio_delay_ms", ch.avAudioDelayMs},
+                        });
+                }
+                if (!(entry.cfg.audioFlows == ch.audioFlows) && entry.output)
+                {
+                    entry.output->updateAudioFlows(ch.audioFlows);
+                }
+                auto map = config::effectiveAudioMap(ch);
+                if (map != config::effectiveAudioMap(entry.cfg))
+                {
+                    log::info("channel_audio_map_changed", {{"channel_index", ch.index}, {"channel_label", ch.label}});
+                }
+                entry.audioMap->set(std::move(map));
+                entry.cfg = ch;
             }
             else if (!(it->second.cfg == ch))
             {
@@ -212,6 +228,7 @@ namespace mxldl::channel
                 log::info("channel_reconfigured", {{"channel_index", ch.index}, {"channel_label", ch.label}});
                 stopEntry(it->second);
                 it->second.cfg = ch;
+                it->second.audioMap->set(config::effectiveAudioMap(ch));
                 if (_started)
                 {
                     startEntry(it->second);

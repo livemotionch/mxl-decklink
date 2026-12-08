@@ -43,8 +43,9 @@ namespace mxldl::mxlbridge
     }
 
     mxlStatus AudioReader::readSamples(std::uint64_t endIndex, std::size_t sampleFrames, std::uint64_t timeoutNs, void* dst,
-        std::size_t deckLinkChannels, std::span<int const> channelMap, config::AudioSampleType sampleType)
+        std::span<int const> sourceOf, config::AudioSampleType sampleType)
     {
+        auto const deckLinkChannels = sourceOf.size();
         if (_maxReadLength == 0 || sampleFrames > endIndex)
         {
             return MXL_ERR_INVALID_ARG;
@@ -66,11 +67,11 @@ namespace mxldl::mxlbridge
             }
             if (sampleType == config::AudioSampleType::Int32)
             {
-                util::interleaveFloatToInt32Mapped(slices, count, channelMap, deckLinkChannels, reinterpret_cast<std::int32_t*>(cursor));
+                util::interleaveFloatToInt32Routed(slices, count, sourceOf, reinterpret_cast<std::int32_t*>(cursor));
             }
             else
             {
-                util::interleaveFloatToInt16Mapped(slices, count, channelMap, deckLinkChannels, reinterpret_cast<std::int16_t*>(cursor));
+                util::interleaveFloatToInt16Routed(slices, count, sourceOf, reinterpret_cast<std::int16_t*>(cursor));
             }
             cursor += count * deckLinkChannels * bytesPerSample;
             remaining -= count;

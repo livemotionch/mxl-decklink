@@ -54,6 +54,13 @@ namespace mxldl::nmosroute
         /// write failed (logged).
         bool save(SavedActivation const& activation);
 
+        /// IS-08 (§3.4.1): the active map of every output that was
+        /// activated, by IS-08 output id ("channel_maps" in the file).
+        [[nodiscard]] std::map<std::string, ChannelMap> channelMaps() const;
+
+        /// Stores an output's active map and rewrites the file.
+        bool saveChannelMap(std::string const& outputId, ChannelMap const& map);
+
         [[nodiscard]] std::string const& path() const
         {
             return _path;
@@ -65,6 +72,7 @@ namespace mxldl::nmosroute
         std::string _path;
         mutable std::mutex _mutex;
         std::map<std::string, SavedActivation> _entries; // by leg id
+        std::map<std::string, ChannelMap> _maps; // by IS-08 output id
     };
 
     struct RestoreOutcome

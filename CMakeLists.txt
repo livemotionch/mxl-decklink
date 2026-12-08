@@ -214,6 +214,7 @@ if(MXL_DECKLINK_BUILD_TESTS)
         tests/unit/test_diagnose.cpp
         tests/unit/test_fillkey.cpp
         tests/unit/test_avdelay.cpp
+        tests/unit/test_output_audio.cpp
     )
     target_link_libraries(unit-tests PRIVATE mxl-decklink-core)
     add_test(NAME unit-tests COMMAND unit-tests)

@@ -70,6 +70,8 @@ namespace mxldl::config
                     "When false, DNS-SD browsing and mDNS self-advertisement are both off (no Avahi required).", true},
                 {"NMOS_RESUME_CONNECTIONS", SettingKind::Global, "bool", {}, "true",
                     "Restore the last IS-05 activation of every MXL sender and receiver after a restart (state/connections.json next to the config file).", true},
+                {"OUTPUT_AUDIO_FLOWS", SettingKind::Global, "int", {}, "8",
+                    "Audio receivers per output channel (1–16). The first is CHx_AF0; the others are unassigned until an IS-05 activation connects them. The IS-08 channel map picks each embedded channel from them.", true},
                 {"NMOS_HOST_ADDRESS", SettingKind::Global, "string", {}, "",
                     "IP address literal announced in IS-04 and IS-05. Default: first non-loopback IPv4.", true},
                 {"CONFIG_DIR", SettingKind::Global, "path", {}, "/config",

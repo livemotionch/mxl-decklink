@@ -8,9 +8,11 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
+#include "channel/audiomap.hpp"
 #include "channel/avdelay.hpp"
 #include "channel/reopen_schedule.hpp"
 #include "channel/state.hpp"
@@ -28,7 +30,8 @@ namespace mxldl::channel
     {
     public:
         OutputChannel(config::Config const& globalCfg, config::ChannelConfig const& chCfg, dl::ISubDevice& subDevice, mxlbridge::Domain& domain,
-            ops::Registry& metrics, std::string cardIdLabel, std::shared_ptr<AvDelayControl> av = nullptr);
+            ops::Registry& metrics, std::string cardIdLabel, std::shared_ptr<AvDelayControl> av = nullptr,
+            std::shared_ptr<AudioMapControl> audioMap = nullptr);
         ~OutputChannel();
 
         OutputChannel(OutputChannel const&) = delete;
@@ -49,6 +52,12 @@ namespace mxldl::channel
 
         void housekeeping();
 
+        /// Live (§3.4.1): new routes of the audio receivers (flow id,
+        /// master_enable, domain), the same slots as now. The supervisor
+        /// re-opens the changed receivers' readers without stopping the
+        /// playback; their channels are silent until the new flow is read.
+        void updateAudioFlows(std::vector<config::AudioFlowConfig> flows);
+
     private:
         struct AudioFlowReader
         {
@@ -65,6 +74,11 @@ namespace mxldl::channel
             std::uint64_t lastHead = 0; // head index last seen
             std::uint64_t headChangeNs = 0; // steady ns when lastHead last changed
             mxlFlowConfigInfo config{}; // at bring-up
+            /// `config` holds the flow's format (opened once): a re-open of
+            /// another format restarts the channel. False for a receiver
+            /// opened for the first time (connected live, or its flow was
+            /// missing at bring-up).
+            bool configKnown = false;
         };
 
         /// Why a frame was repeated instead of read (§2.4); a label of
@@ -79,6 +93,14 @@ namespace mxldl::channel
         };
 
         void supervisorLoop();
+        /// Supervisor thread: applies updateAudioFlows. Streaming: swaps
+        /// the changed receivers' readers (re-opened by
+        /// reopenInvalidReaders); else only the configuration for the next
+        /// bring-up.
+        void applyPendingAudioFlows();
+        /// _callbackMutex held: rebuilds the per-receiver DeckLink channel
+        /// sources from the channel map.
+        void rebuildAudioSources();
         bool bringUp();
         void tearDownStreaming();
         void onFrameCompleted(std::uint64_t frameId, dl::CompletionResult result);
@@ -167,6 +189,15 @@ namespace mxldl::channel
         mxlRational _videoRate{};
         mxlFlowConfigInfo _videoConfig{}; // at bring-up
         std::vector<AudioFlowReader> _audioFlows;
+        /// Channel map (§3.4.1), shared with the channel manager.
+        std::shared_ptr<AudioMapControl> _audioMap;
+        /// _callbackMutex: per _audioFlows slot, the flow channel each
+        /// DeckLink channel plays (-1 = not from this receiver), built from
+        /// _audioMap at generation _audioMapGeneration (0 = rebuild).
+        std::vector<std::vector<int>> _audioSources;
+        std::uint64_t _audioMapGeneration = 0;
+        std::mutex _pendingAudioMutex;
+        std::optional<std::vector<config::AudioFlowConfig>> _pendingAudioFlows;
         /// Released before the readers: the group holds raw reader handles.
         std::unique_ptr<mxlbridge::FlowSyncGroup> _sync;
 

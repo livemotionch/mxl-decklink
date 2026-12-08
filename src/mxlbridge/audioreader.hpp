@@ -26,9 +26,10 @@ namespace mxldl::mxlbridge
 
         /// Reads `sampleFrames` float32 samples per flow channel ending at
         /// `endIndex` and merges them into interleaved DeckLink PCM via
-        /// `channelMap` (MXL ch → DeckLink ch). Does not clear `dst`.
-        mxlStatus readSamples(std::uint64_t endIndex, std::size_t sampleFrames, std::uint64_t timeoutNs, void* dst, std::size_t deckLinkChannels,
-            std::span<int const> channelMap, config::AudioSampleType sampleType);
+        /// `sourceOf` (one entry per DeckLink channel: the flow channel it
+        /// plays, or -1). Does not clear `dst`.
+        mxlStatus readSamples(std::uint64_t endIndex, std::size_t sampleFrames, std::uint64_t timeoutNs, void* dst, std::span<int const> sourceOf,
+            config::AudioSampleType sampleType);
 
         [[nodiscard]] std::uint32_t channelCount() const
         {

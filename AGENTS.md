@@ -48,6 +48,10 @@ LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/smoke.sh build/mxl-decklink
 LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/fillkey-smoke.sh build/mxl-decklink
 # BCP-007-03 node (only when the binary was built with MXL_DECKLINK_NMOS)
 LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/nmos-smoke.sh build/mxl-decklink
+# output audio from several flows + IS-08 (mock card markers)
+LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/output-audio-smoke.sh build/mxl-decklink
+# AMWA IS-08-01 (docker, host network)
+LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/is08-conformance.sh build/mxl-decklink
 ```
 
 CI and `docker/Dockerfile` always link nmos-cpp (`NMOS_CPP_REF` in those files).

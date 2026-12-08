@@ -89,9 +89,34 @@ namespace mxldl::config
         /// receiver). Empty means the process domain. Each receiver has its
         /// own: video and audio of one output may come from different domains.
         std::string readerDomainPath;
+        /// Output channels: a receiver slot added up to OUTPUT_AUDIO_FLOWS
+        /// with no CHx_AFn_* of its own (unassigned until an IS-05
+        /// activation connects it). Not written to the config file: its
+        /// route lives in state/connections.json (§7.7).
+        bool implicitSlot = false;
 
         bool operator==(AudioFlowConfig const&) const = default;
     };
+
+    /// One embedded channel of an output (§3.4.1): the audio flow (receiver)
+    /// and that flow's channel it plays, or unrouted (silence).
+    struct AudioRoute
+    {
+        int flow = -1; // AudioFlowConfig::index; -1 = unrouted
+        int channel = 0; // channel of that flow (0-based)
+
+        [[nodiscard]] bool routed() const
+        {
+            return flow >= 0;
+        }
+
+        bool operator==(AudioRoute const&) const = default;
+    };
+
+    /// Largest number of audio receivers per output (OUTPUT_AUDIO_FLOWS).
+    constexpr int kMaxOutputAudioFlows = 16;
+    /// Channels an output audio receiver (IS-08 input) offers.
+    constexpr int kOutputAudioInputChannels = 64;
 
     struct ChannelConfig
     {
@@ -121,6 +146,10 @@ namespace mxldl::config
 
         util::Uuid videoFlowId{};
         std::vector<AudioFlowConfig> audioFlows;
+        /// Output channels: the IS-08 channel map (§3.4.1), one entry per
+        /// DeckLink channel (audioChannelCount). Empty = the default from the
+        /// CHx_AFn_MAP routing matrix (effectiveAudioMap). Applied live.
+        std::vector<AudioRoute> audioMap;
         std::optional<util::Uuid> ancFlowId;
         /// IS-05 master_enable for the video leg and the ANC leg (BCP-007-03).
         /// False parks an output (no playback) and skips that input writer.
@@ -190,7 +219,19 @@ namespace mxldl::config
             a.avAudioDelayMs = o.avAudioDelayMs;
             return a == o;
         }
+
+        /// Equal but for what an output applies live, without a restart:
+        /// the A/V delays, the channel map, and its audio receivers' routes
+        /// (flow id, master_enable, domain) when the receivers stay the same
+        /// slots (§3.4.1). Inputs: the A/V delays only.
+        [[nodiscard]] bool sameExceptLive(ChannelConfig const& o) const;
     };
+
+    /// The channel map an output plays: `audioMap` when set (padded or cut
+    /// to audioChannelCount), else the CHx_AFn_MAP routing matrix (DeckLink
+    /// channel k ← the flow whose map lists k, at that position). Empty for
+    /// inputs and with audio off.
+    [[nodiscard]] std::vector<AudioRoute> effectiveAudioMap(ChannelConfig const& ch);
 
     struct Config
     {
@@ -239,6 +280,9 @@ namespace mxldl::config
         /// Restore the last IS-05 /active of every Sender and Receiver after
         /// a restart (state/connections.json next to the config file, §7.7).
         bool nmosResumeConnections = true;
+        /// Audio receivers per output channel (OUTPUT_AUDIO_FLOWS, 1..16):
+        /// CHx_AFn_* slots are added up to this count, unassigned (§3.4.1).
+        int outputAudioFlows = 8;
         /// IP literal announced in IS-04/IS-05. Empty means the first
         /// non-loopback IPv4, resolved at startup when NMOS is enabled.
         std::string nmosHostAddress;
@@ -277,6 +321,12 @@ namespace mxldl::config
     /// Parses and validates the full configuration (§4.1–§4.4).
     /// Throws ConfigError on any violation.
     Config loadConfig(EnvReader const& env);
+
+    /// A configuration change (web API, §7.5.3) keeps what IS-05 and IS-08
+    /// set at runtime and the config file does not hold: the routes of an
+    /// output's implicit audio receivers, the receivers' domains while
+    /// their flow stays, and the channel map while the channel count stays.
+    void keepRuntimeRoutes(std::vector<ChannelConfig>& next, std::vector<ChannelConfig> const& running);
 
     /// True when the card-wide (non-channel) parts are identical — used to
     /// decide `restart_required` for runtime config changes (§7.5.3).

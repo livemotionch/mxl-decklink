@@ -160,6 +160,24 @@ whose domain or flow is not there yet waits for it; a saved route that is no
 longer valid comes up with `master_enable` false (log
 `restored_activation_disabled`). Spec §7.7.
 
+**Output audio from several flows (IS-08).** Every output with audio has
+`OUTPUT_AUDIO_FLOWS` (default 8, 1–16) audio receivers: `<output> Audio`
+(`CHx_AF0`, unchanged) and `<output> Audio 2` … `<output> Audio N` (tag
+`urn:x-livemotion:audio-flow`), each connected over IS-05 on its own. The
+node serves the IS-08 Channel Mapping API v1.0 on `NMOS_PORT`
+(`/x-nmos/channelmapping/v1.0/`): input `ch<x>-audio-<n>` per receiver,
+output `ch<x>` per output channel. An activation picks, per embedded SDI
+channel, an input channel or silence; it plays from the next audio block,
+without a restart, and is saved with the routes. Never activated, an output
+plays its `CHx_AFn_MAP` matrix. Changing only an output's audio receivers
+over IS-05 does not restart it either. Spec §3.4.1.
+
+```bash
+curl -s localhost:3212/x-nmos/channelmapping/v1.0/io
+curl -s -X POST localhost:3212/x-nmos/channelmapping/v1.0/map/activations -H 'content-type: application/json' \
+  -d '{"activation":{"mode":"activate_immediate"},"action":{"ch1":{"0":{"input":"ch1-audio-1","channel_index":0},"2":{"input":"ch1-audio-2","channel_index":3},"3":{"input":null,"channel_index":null}}}}'
+```
+
 ### Exit codes
 
 | Code | When |
@@ -362,7 +380,11 @@ plays.
 send a key instead of bars, for a fill+key input: a moving opaque box, a
 half-transparent band and transparent elsewhere.
 `MOCK_KEY_LOSS_AFTER_FRAMES` / `MOCK_KEY_LOSS_DURATION_FRAMES` take the key's
-signal away.
+signal away. `MOCK_AUDIO_PATTERN=index` replaces the tone by a marker per
+channel and sample (sub-device × 32 + channel + 1 in the top byte, the TAI
+sample index below), and `MOCK_PLAYBACK_AUDIO_FILE=<path>` writes every 25th
+audio block an output plays to that file, to check which input channel an
+output channel plays and that flows stay in sync.
 
 ```bash
 # unit tests
@@ -373,6 +395,10 @@ LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/smoke.sh build/mxl-decklink
 LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/fillkey-smoke.sh build/mxl-decklink
 # BCP-007-03 node (binary built with -DMXL_DECKLINK_NMOS=ON)
 LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/nmos-smoke.sh build/mxl-decklink
+# output audio from several flows: IS-04 receivers, IS-08 map, media through the mock card
+LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/output-audio-smoke.sh build/mxl-decklink
+# AMWA nmos-testing IS-08-01 against the node (needs docker and host networking)
+LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/is08-conformance.sh build/mxl-decklink
 ```
 
 ## Known deviations from SPECIFICATION.md

@@ -113,6 +113,13 @@ namespace
         std::vector<std::uint8_t> lastBytes;
         std::uint32_t audioSampleFrames = 0; // of the last audio block
         std::vector<std::uint32_t> audioBlockSizes; // sample frames of every audio block
+        std::vector<std::int32_t> lastAudio; // interleaved PCM of the last audio block
+
+        std::vector<std::int32_t> lastAudioBlock()
+        {
+            std::lock_guard const lock{mutex};
+            return lastAudio;
+        }
 
         /// Median of audio block - video grain over the pairs from `from`:
         /// constant while audio and video stay in sync.
@@ -253,6 +260,7 @@ namespace
             ++_played->audioBlocks;
             _played->audioSampleFrames = sampleFrames;
             _played->audioBlockSizes.push_back(sampleFrames);
+            _played->lastAudio.assign(samples, samples + n);
             _played->audioBlocksWithSound += sound ? 1 : 0;
             if (sound && !_played->grains.empty())
             {
@@ -1784,5 +1792,132 @@ TEST_CASE("A/V sync delays on an output: video and audio read later, changed liv
     CHECK(out.status().state.load() == channel::State::Healthy);
     out.stop();
     audio.reset();
+    video.reset();
+}
+
+namespace
+{
+    /// Every sample frame of an interleaved block has these values per
+    /// DeckLink channel.
+    bool blockIs(std::vector<std::int32_t> const& pcm, std::vector<std::int32_t> const& perChannel)
+    {
+        auto const channels = perChannel.size();
+        if (pcm.empty() || pcm.size() % channels != 0)
+        {
+            return false;
+        }
+        for (std::size_t i = 0; i < pcm.size(); ++i)
+        {
+            if (pcm[i] != perChannel[i % channels])
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+TEST_CASE("output audio: a second receiver connects and the channel map changes live, without a restart (§3.4.1)")
+{
+    Rig rig("chmap");
+    rig.withAudio();
+    rig.ch.audioChannelCount = 4;
+    rig.ch.audioFlows[0].index = 0;
+    config::AudioFlowConfig second; // an unassigned receiver slot (OUTPUT_AUDIO_FLOWS)
+    second.index = 1;
+    second.channelCount = 64;
+    second.implicitSlot = true;
+    rig.ch.audioFlows.push_back(second);
+    auto paramsB = rig.audio;
+    paramsB.id = *util::parseUuid("5d1f0c55-3a0e-4f0b-8f4d-1c2a3b4c5d03");
+    paramsB.label = "reopen-audio-b";
+
+    auto video = std::make_unique<VideoSource>(*rig.domain, rig.video, kGen1);
+    auto audioA = std::make_unique<AudioSource>(*rig.domain, rig.audio, 0x10000000);
+    auto audioB = std::make_unique<AudioSource>(*rig.domain, paramsB, 0x20000000);
+    std::this_thread::sleep_for(200ms);
+
+    // Default map: the CHx_AF0_MAP routing matrix (out 0-1 ← receiver 1).
+    auto map = std::make_shared<channel::AudioMapControl>(config::effectiveAudioMap(rig.ch));
+    channel::OutputChannel out(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test", nullptr, map);
+    out.start();
+    REQUIRE(waitUntil([&] { return out.status().state.load() == channel::State::Healthy; }, 3s));
+    auto const a = 0x10000000;
+    auto const b = 0x20000000;
+    CHECK(waitUntil([&] { return blockIs(rig.played->lastAudioBlock(), {a, a, 0, 0}); }, 2s));
+
+    // IS-05 connects receiver 2 (no CHx_AF1_* at start), IS-08 maps out 2 and
+    // 3 to its channel 1 (one input channel on two output channels).
+    auto flows = rig.ch.audioFlows;
+    flows[1].flowId = paramsB.id;
+    out.updateAudioFlows(flows);
+    map->set({{0, 0}, {0, 1}, {1, 1}, {1, 1}});
+    CHECK(waitUntil([&] { return blockIs(rig.played->lastAudioBlock(), {a, a, b, b}); }, 2s));
+
+    // Unrouted is silence; a channel past the flow's count too.
+    map->set({{0, 0}, {}, {1, 0}, {1, 5}});
+    CHECK(waitUntil([&] { return blockIs(rig.played->lastAudioBlock(), {a, 0, b, 0}); }, 2s));
+
+    // Receiver 2 disconnected: its channels are silent, the output plays on.
+    flows[1].flowId = util::Uuid{};
+    out.updateAudioFlows(flows);
+    CHECK(waitUntil([&] { return blockIs(rig.played->lastAudioBlock(), {a, 0, 0, 0}); }, 2s));
+
+    CHECK(rig.reconnects() == 0.0);
+    CHECK(out.status().state.load() == channel::State::Healthy);
+    out.stop();
+    audioB.reset();
+    audioA.reset();
+    video.reset();
+}
+
+TEST_CASE("output audio: receivers are read at the same sample index (§3.4.1)")
+{
+    Rig rig("chsync");
+    rig.withAudio();
+    rig.ch.audioChannelCount = 4;
+    rig.ch.audioFlows[0].index = 0;
+    auto paramsB = rig.audio;
+    paramsB.id = *util::parseUuid("5d1f0c55-3a0e-4f0b-8f4d-1c2a3b4c5d04");
+    config::AudioFlowConfig second;
+    second.index = 1;
+    second.flowId = paramsB.id;
+    second.channelCount = 2;
+    rig.ch.audioFlows.push_back(second);
+    rig.ch.audioMap = {{0, 0}, {}, {1, 0}, {}};
+
+    auto video = std::make_unique<VideoSource>(*rig.domain, rig.video, kGen1);
+    auto audioA = std::make_unique<AudioSource>(*rig.domain, rig.audio, kStamped);
+    // The second flow is written 30 ms later: the output still waits for
+    // and plays the same sample index from both.
+    auto audioB = std::make_unique<AudioSource>(*rig.domain, paramsB, kStamped, 0, 1440);
+    std::this_thread::sleep_for(300ms);
+
+    channel::OutputChannel out(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test");
+    out.start();
+    REQUIRE(waitUntil([&] { return out.status().state.load() == channel::State::Healthy; }, 3s));
+    REQUIRE(waitUntil([&] { return rig.played->soundBlocks() >= 20; }, 3s));
+    int checked = 0;
+    int same = 0;
+    for (int i = 0; i < 20; ++i)
+    {
+        auto const pcm = rig.played->lastAudioBlock();
+        if (pcm.size() >= 4 && pcm[0] != 0 && pcm[2] != 0)
+        {
+            ++checked;
+            bool equal = true;
+            for (std::size_t s = 0; s + 3 < pcm.size(); s += 4)
+            {
+                equal = equal && pcm[s] == pcm[s + 2] && pcm[s + 1] == 0 && pcm[s + 3] == 0;
+            }
+            same += equal ? 1 : 0;
+        }
+        std::this_thread::sleep_for(20ms);
+    }
+    CHECK(checked >= 15);
+    CHECK(same == checked);
+    out.stop();
+    audioB.reset();
+    audioA.reset();
     video.reset();
 }

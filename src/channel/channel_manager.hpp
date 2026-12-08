@@ -115,6 +115,8 @@ namespace mxldl::channel
             std::unique_ptr<OutputChannel> output;
             /// A/V delays (§3.11): kept across restarts of the channel.
             std::shared_ptr<AvDelayControl> av;
+            /// Outputs: the channel map (§3.4.1), applied live.
+            std::shared_ptr<AudioMapControl> audioMap;
         };
         static std::shared_ptr<AvDelayControl> makeAv(config::ChannelConfig const& ch);
         /// The entry whose label is `id`, else whose index is `id` (_mutex held).

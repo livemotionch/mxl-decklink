@@ -130,6 +130,84 @@ namespace mxldl::nmosroute
         return legs;
     }
 
+    std::string channelMapInputId(int channelIndex, int audioIndex)
+    {
+        return "ch" + std::to_string(channelIndex) + "-audio-" + std::to_string(audioIndex + 1);
+    }
+
+    std::string channelMapOutputId(int channelIndex)
+    {
+        return "ch" + std::to_string(channelIndex);
+    }
+
+    std::optional<std::pair<int, int>> parseChannelMapInputId(std::string const& id)
+    {
+        auto const parseNumber = [](std::string const& text) -> std::optional<int> {
+            if (text.empty() || text.size() > 4 || text.find_first_not_of("0123456789") != std::string::npos)
+            {
+                return std::nullopt;
+            }
+            return std::stoi(text);
+        };
+        auto const sep = id.find("-audio-");
+        if (id.rfind("ch", 0) != 0 || sep == std::string::npos)
+        {
+            return std::nullopt;
+        }
+        auto const channel = parseNumber(id.substr(2, sep - 2));
+        auto const receiver = parseNumber(id.substr(sep + 7));
+        if (!channel || !receiver || *receiver < 1)
+        {
+            return std::nullopt;
+        }
+        return std::make_pair(*channel, *receiver - 1);
+    }
+
+    ChannelMap channelMapOf(config::ChannelConfig const& ch)
+    {
+        ChannelMap out;
+        for (auto const& route : config::effectiveAudioMap(ch))
+        {
+            if (route.routed())
+            {
+                out.push_back(ChannelMapEntry{channelMapInputId(ch.index, route.flow), route.channel});
+            }
+            else
+            {
+                out.push_back(std::nullopt);
+            }
+        }
+        return out;
+    }
+
+    std::optional<std::string> applyChannelMap(config::ChannelConfig& ch, ChannelMap const& map)
+    {
+        if (ch.direction != config::Direction::Output || !ch.audioEnable)
+        {
+            return "channel " + std::to_string(ch.index) + " is no output with audio";
+        }
+        if (map.size() != static_cast<std::size_t>(ch.audioChannelCount))
+        {
+            return "the map has " + std::to_string(map.size()) + " channels, the output " + std::to_string(ch.audioChannelCount);
+        }
+        std::vector<config::AudioRoute> routes(map.size());
+        for (std::size_t k = 0; k < map.size(); ++k)
+        {
+            if (!map[k])
+            {
+                continue;
+            }
+            auto const parsed = parseChannelMapInputId(map[k]->input);
+            if (!parsed || parsed->first != ch.index || map[k]->channelIndex < 0 || map[k]->channelIndex >= config::kOutputAudioInputChannels)
+            {
+                continue; // not an input of this output: silence
+            }
+            routes[k] = config::AudioRoute{parsed->second, map[k]->channelIndex};
+        }
+        ch.audioMap = std::move(routes);
+        return std::nullopt;
+    }
+
     std::optional<std::string> applyActivation(std::vector<config::ChannelConfig>& channels, std::vector<Leg> const& legs, Activation const& activation,
         std::vector<DomainBinding> const& domains, std::string const& primaryDomainPath, bool requireDomainDirectory)
     {

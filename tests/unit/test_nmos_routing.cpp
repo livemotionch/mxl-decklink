@@ -52,7 +52,8 @@ TEST_CASE("NMOS legs are stable and activations retarget one MXL flow")
     }));
     constexpr std::uint32_t card = 0xa1b2c3d4;
     auto const legs = nmosroute::enumerateLegs(cfg, card);
-    REQUIRE(legs.size() == 4);
+    // Input: video + AF0. Output: video + OUTPUT_AUDIO_FLOWS (8) audio receivers.
+    REQUIRE(legs.size() == 11);
     CHECK(legs[0].sender);
     CHECK(legs[2].sender == false);
     CHECK(nmosroute::enumerateLegs(cfg, card)[0].id == legs[0].id);

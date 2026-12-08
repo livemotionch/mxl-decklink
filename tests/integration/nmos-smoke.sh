@@ -181,7 +181,9 @@ base = f"http://127.0.0.1:{port}"
 with urllib.request.urlopen(base + "/x-nmos/node/v1.3/receivers", timeout=3) as resp:
     receivers = json.load(resp)
 def receiver(fmt):
-    return next(r for r in receivers if r["format"] == fmt and r["label"].startswith("nmos-smoke-out"))
+    # The output's first audio receiver keeps its label (OUTPUT_AUDIO_FLOWS adds "... Audio 2" and on).
+    want = "nmos-smoke-out Audio" if fmt.endswith("audio") else "nmos-smoke-out Video"
+    return next(r for r in receivers if r["format"] == fmt and r["label"] == want)
 def patch(rid, body):
     req = urllib.request.Request(base + f"/x-nmos/connection/v1.2/single/receivers/{rid}/staged",
                                  data=json.dumps(body).encode(), method="PATCH",
@@ -216,7 +218,9 @@ def get(path):
         return json.load(resp)
 receivers = get("/x-nmos/node/v1.3/receivers")
 def receiver(fmt):
-    return next(r for r in receivers if r["format"] == fmt and r["label"].startswith("nmos-smoke-out"))
+    # The output's first audio receiver keeps its label (OUTPUT_AUDIO_FLOWS adds "... Audio 2" and on).
+    want = "nmos-smoke-out Audio" if fmt.endswith("audio") else "nmos-smoke-out Video"
+    return next(r for r in receivers if r["format"] == fmt and r["label"] == want)
 audio = get(f"/x-nmos/connection/v1.2/single/receivers/{receiver('urn:x-nmos:format:audio')['id']}/active")
 video = get(f"/x-nmos/connection/v1.2/single/receivers/{receiver('urn:x-nmos:format:video')['id']}/active")
 assert audio["master_enable"] is True, audio

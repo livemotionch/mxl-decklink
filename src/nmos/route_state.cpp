@@ -128,6 +128,7 @@ namespace mxldl::nmosroute
     {
         std::lock_guard const lock{_mutex};
         _entries.clear();
+        _maps.clear();
         std::ifstream in(_path);
         if (!in)
         {
@@ -187,7 +188,35 @@ namespace mxldl::nmosroute
             saved.peerId = readOptionalString(a, saved.sender ? "receiver_id" : "sender_id");
             _entries[id] = std::move(saved);
         }
-        log::info("route_state_loaded", {{"path", _path}, {"resources", static_cast<std::uint64_t>(_entries.size())}});
+        if (auto const maps = top.find("channel_maps"); maps != top.end() && maps->second.is<picojson::object>())
+        {
+            for (auto const& [id, list] : maps->second.get<picojson::object>())
+            {
+                if (!list.is<picojson::array>())
+                {
+                    continue;
+                }
+                ChannelMap map;
+                for (auto const& item : list.get<picojson::array>())
+                {
+                    if (item.is<picojson::object>())
+                    {
+                        auto const& o = item.get<picojson::object>();
+                        auto const input = readOptionalString(o, "input");
+                        auto const index = o.find("channel_index");
+                        if (input && index != o.end() && index->second.is<double>())
+                        {
+                            map.push_back(ChannelMapEntry{*input, static_cast<int>(index->second.get<double>())});
+                            continue;
+                        }
+                    }
+                    map.push_back(std::nullopt);
+                }
+                _maps[id] = std::move(map);
+            }
+        }
+        log::info("route_state_loaded",
+            {{"path", _path}, {"resources", static_cast<std::uint64_t>(_entries.size())}, {"channel_maps", static_cast<std::uint64_t>(_maps.size())}});
     }
 
     std::vector<SavedActivation> RouteState::all() const
@@ -220,6 +249,19 @@ namespace mxldl::nmosroute
         return writeLocked();
     }
 
+    std::map<std::string, ChannelMap> RouteState::channelMaps() const
+    {
+        std::lock_guard const lock{_mutex};
+        return _maps;
+    }
+
+    bool RouteState::saveChannelMap(std::string const& outputId, ChannelMap const& map)
+    {
+        std::lock_guard const lock{_mutex};
+        _maps[outputId] = map;
+        return writeLocked();
+    }
+
     bool RouteState::writeLocked()
     {
         picojson::object resources;
@@ -239,6 +281,25 @@ namespace mxldl::nmosroute
         picojson::object top;
         top["version"] = picojson::value(1.0);
         top["resources"] = picojson::value(resources);
+        picojson::object maps;
+        for (auto const& [id, map] : _maps)
+        {
+            picojson::array list;
+            for (auto const& entry : map)
+            {
+                if (!entry)
+                {
+                    list.emplace_back();
+                    continue;
+                }
+                picojson::object o;
+                o["input"] = picojson::value(entry->input);
+                o["channel_index"] = picojson::value(static_cast<double>(entry->channelIndex));
+                list.emplace_back(o);
+            }
+            maps[id] = picojson::value(list);
+        }
+        top["channel_maps"] = picojson::value(maps);
         auto const text = picojson::value(top).serialize(true);
 
         std::error_code ec;

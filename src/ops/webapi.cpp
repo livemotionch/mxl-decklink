@@ -139,7 +139,27 @@ namespace mxldl::ops
                 }
                 out << "}";
             }
-            out << "]}";
+            out << "]";
+            if (v.cfg.direction == config::Direction::Output)
+            {
+                // §3.4.1: what each embedded channel plays (IS-08 map).
+                out << ",\"channel_map\":[";
+                auto const map = config::effectiveAudioMap(v.cfg);
+                for (std::size_t k = 0; k < map.size(); ++k)
+                {
+                    out << (k > 0 ? "," : "");
+                    if (map[k].routed())
+                    {
+                        out << "{\"flow\":" << map[k].flow << ",\"channel\":" << map[k].channel << "}";
+                    }
+                    else
+                    {
+                        out << "null";
+                    }
+                }
+                out << "]";
+            }
+            out << "}";
         }
     }
 
@@ -554,6 +574,7 @@ namespace mxldl::ops
         // §7.5.3: apply per-channel changes live; flag global changes.
         bool restartRequired = !config::globalPartEquals(update.config, _activeCfg);
 
+        config::keepRuntimeRoutes(update.config.channels, _channels.channelConfigs());
         auto applyResult = _channels.applyChannels(update.config.channels);
         if (std::holds_alternative<std::string>(applyResult))
         {

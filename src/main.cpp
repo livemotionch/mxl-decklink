@@ -302,6 +302,10 @@ int main(int argc, char** argv)
                         consider(prefix + "MXL_ACTIVE", ch.videoMxlActive ? "true" : "false");
                         for (auto const& af : ch.audioFlows)
                         {
+                            if (af.implicitSlot)
+                            {
+                                continue; // its route is in state/connections.json only (§3.4.1)
+                            }
                             auto const afPrefix = prefix + "AF" + std::to_string(af.index) + "_";
                             consider(afPrefix + "FLOW_ID", af.flowId.toString());
                             consider(afPrefix + "MXL_ACTIVE", af.mxlActive ? "true" : "false");

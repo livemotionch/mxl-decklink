@@ -51,4 +51,13 @@ namespace mxldl::util
 
     void interleaveFloatToInt16Mapped(mxlWrappedMultiBufferSlice const& src, std::size_t sampleFrames, std::span<int const> map,
         std::size_t deckLinkChannels, std::int16_t* dst);
+
+    /// Channel-map interleave (IS-08, §3.4.1): `sourceOf` has one entry per
+    /// DeckLink channel k, the MXL buffer it plays or -1. Writes only the
+    /// DeckLink channels with an entry; one MXL buffer may feed several. A
+    /// buffer past the flow's channel count writes silence. Does not clear
+    /// the other DeckLink channels (caller zeros the buffer first).
+    void interleaveFloatToInt32Routed(mxlWrappedMultiBufferSlice const& src, std::size_t sampleFrames, std::span<int const> sourceOf, std::int32_t* dst);
+
+    void interleaveFloatToInt16Routed(mxlWrappedMultiBufferSlice const& src, std::size_t sampleFrames, std::span<int const> sourceOf, std::int16_t* dst);
 }

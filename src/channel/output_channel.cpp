@@ -115,7 +115,8 @@ namespace mxldl::channel
     }
 
     OutputChannel::OutputChannel(config::Config const& globalCfg, config::ChannelConfig const& chCfg, dl::ISubDevice& subDevice,
-        mxlbridge::Domain& domain, ops::Registry& metrics, std::string cardIdLabel, std::shared_ptr<AvDelayControl> av)
+        mxlbridge::Domain& domain, ops::Registry& metrics, std::string cardIdLabel, std::shared_ptr<AvDelayControl> av,
+        std::shared_ptr<AudioMapControl> audioMap)
         : _globalCfg(globalCfg)
         , _cfg(chCfg)
         , _subDevice(subDevice)
@@ -123,6 +124,7 @@ namespace mxldl::channel
         , _cardIdLabel(std::move(cardIdLabel))
         , _av(av ? std::move(av) : std::make_shared<AvDelayControl>(AvDelayMs{chCfg.avVideoDelayMs, chCfg.avAudioDelayMs}))
     {
+        _audioMap = audioMap ? std::move(audioMap) : std::make_shared<AudioMapControl>(config::effectiveAudioMap(chCfg));
         _status.setActiveVideoFlowId(_cfg.videoFlowId.toString());
 
         ops::Labels const labels = {
@@ -235,6 +237,7 @@ namespace mxldl::channel
         std::size_t attempt = 0;
         while (_running.load())
         {
+            applyPendingAudioFlows();
             if (!_cfg.videoMxlActive)
             {
                 // IS-05 master_enable is false: hold the sub-device idle until
@@ -351,8 +354,109 @@ namespace mxldl::channel
     {
         std::unique_lock lock{_wakeMutex};
         _wake.wait_for(lock, timeout, [this] {
-            return _reopenRequested.load() || !_running.load();
+            return _reopenRequested.load() || !_running.load() || _pendingAudioFlows.has_value();
         });
+    }
+
+    void OutputChannel::updateAudioFlows(std::vector<config::AudioFlowConfig> flows)
+    {
+        {
+            std::lock_guard const lock{_wakeMutex};
+            std::lock_guard const pending{_pendingAudioMutex};
+            _pendingAudioFlows = std::move(flows);
+        }
+        _wake.notify_one();
+    }
+
+    void OutputChannel::applyPendingAudioFlows()
+    {
+        std::optional<std::vector<config::AudioFlowConfig>> flows;
+        {
+            std::lock_guard const lock{_wakeMutex};
+            std::lock_guard const pending{_pendingAudioMutex};
+            flows.swap(_pendingAudioFlows);
+        }
+        if (!flows)
+        {
+            return;
+        }
+        if (!_streamingUp.load())
+        {
+            _cfg.audioFlows = std::move(*flows); // the next bring-up opens them
+            return;
+        }
+        std::vector<std::unique_ptr<mxlbridge::AudioReader>> old;
+        bool reopen = false;
+        {
+            std::lock_guard const lock{_callbackMutex};
+            for (auto const& next : *flows)
+            {
+                for (auto& af : _audioFlows)
+                {
+                    if (af.cfg.index != next.index ||
+                        (af.cfg.flowId == next.flowId && af.cfg.mxlActive == next.mxlActive && af.cfg.readerDomainPath == next.readerDomainPath))
+                    {
+                        continue;
+                    }
+                    if (af.reader)
+                    {
+                        if (_sync && !af.stalled && !af.flowInvalid)
+                        {
+                            _sync->removeReader(af.reader->handle());
+                        }
+                        old.push_back(std::move(af.reader));
+                    }
+                    af.cfg = next;
+                    af.stalled = false;
+                    af.stallHead = 0;
+                    af.lastHead = 0;
+                    af.headChangeNs = 0;
+                    af.config = {};
+                    af.configKnown = false;
+                    // Opened by reopenInvalidReaders, which retries while the
+                    // flow is not there; silent until then.
+                    af.flowInvalid = !next.flowId.isNil() && next.mxlActive;
+                    reopen = reopen || af.flowInvalid;
+                    log::info("audio_receiver_changed",
+                        {
+                            {"channel_index", _cfg.index},
+                            {"channel_label", _cfg.label},
+                            {"audio_flow", next.index},
+                            {"flow_id", next.flowId.toString()},
+                            {"master_enable", next.mxlActive},
+                        });
+                }
+            }
+            updateStallClock();
+        }
+        _cfg.audioFlows = std::move(*flows);
+        old.clear(); // released outside the lock (callbacks wait for it)
+        if (reopen)
+        {
+            _reopen.flowInvalid(steadyNowNs());
+        }
+    }
+
+    void OutputChannel::rebuildAudioSources()
+    {
+        _audioMapGeneration = _audioMap->generation();
+        auto const map = _audioMap->get();
+        auto const deckChannels = static_cast<std::size_t>(_cfg.audioChannelCount);
+        _audioSources.assign(_audioFlows.size(), std::vector<int>(deckChannels, -1));
+        for (std::size_t k = 0; k < map.size() && k < deckChannels; ++k)
+        {
+            if (!map[k].routed())
+            {
+                continue;
+            }
+            for (std::size_t slot = 0; slot < _audioFlows.size(); ++slot)
+            {
+                if (_audioFlows[slot].cfg.index == map[k].flow)
+                {
+                    _audioSources[slot][k] = map[k].channel;
+                }
+            }
+        }
     }
 
     bool OutputChannel::bringUp()
@@ -406,6 +510,8 @@ namespace mxldl::channel
             _videoRate = _videoReader->grainRate();
             _videoConfig = _videoReader->configInfo();
             _audioFlows.clear();
+            _audioMapGeneration = 0; // rebuilt for these slots at the first block
+            bool audioMissing = false;
             if (_cfg.audioEnable)
             {
                 _audioFlows.reserve(_cfg.audioFlows.size());
@@ -415,8 +521,27 @@ namespace mxldl::channel
                     slot.cfg = afCfg;
                     if (!afCfg.flowId.isNil() && afCfg.mxlActive)
                     {
-                        slot.reader = std::make_unique<mxlbridge::AudioReader>(readerDomain(afCfg.readerDomainPath), afCfg.flowId.toString());
-                        slot.config = slot.reader->configInfo();
+                        try
+                        {
+                            slot.reader = std::make_unique<mxlbridge::AudioReader>(readerDomain(afCfg.readerDomainPath), afCfg.flowId.toString());
+                            slot.config = slot.reader->configInfo();
+                            slot.configKnown = true;
+                        }
+                        catch (std::exception const& e)
+                        {
+                            // §3.4.1: a receiver whose flow is not there
+                            // (yet) is silent; the output plays without it
+                            // and the supervisor keeps opening it.
+                            slot.flowInvalid = true;
+                            audioMissing = true;
+                            log::warn("audio_flow_not_open",
+                                {
+                                    {"channel_index", _cfg.index},
+                                    {"audio_flow", afCfg.index},
+                                    {"flow_id", afCfg.flowId.toString()},
+                                    {"details", e.what()},
+                                });
+                        }
                     }
                     // Nil UUID = unassigned: mapped DeckLink channels stay silent.
                     _audioFlows.push_back(std::move(slot));
@@ -748,6 +873,10 @@ namespace mxldl::channel
             _playing.store(true);
             _streamingUp.store(true);
             setState(State::Healthy);
+            if (audioMissing)
+            {
+                _reopen.flowInvalid(steadyNowNs());
+            }
             log::info("output_channel_started",
                 {
                     {"channel_index", _cfg.index},
@@ -1214,6 +1343,12 @@ namespace mxldl::channel
             pcm = _audioScratchInt16.data();
         }
 
+        if (_audioMapGeneration == 0 || _audioMapGeneration != _audioMap->generation() || _audioSources.size() != _audioFlows.size())
+        {
+            // §3.4.1: a new channel map plays from this block on.
+            rebuildAudioSources();
+        }
+
         bool anyOk = false;
         bool tooEarly = false;
         bool tooLate = false;
@@ -1224,11 +1359,15 @@ namespace mxldl::channel
             {
                 continue; // nil UUID, or a re-created flow being re-opened → silent
             }
+            auto const& sources = _audioSources[slot];
+            if (std::all_of(sources.begin(), sources.end(), [](int c) { return c < 0; }))
+            {
+                continue; // no channel of the map plays this receiver
+            }
             // A stalled flow is read without waiting, so it cannot hold the
             // DeckLink callbacks (§2.4 source stall); its channels stay silent.
             noteHead(af.reader->headIndex(), steadyNowNs(), af.lastHead, af.headChangeNs);
-            auto const status = af.reader->readSamples(blockEnd, blockSamples, af.stalled ? 0 : timeoutNs, pcm, deckChannels,
-                af.cfg.deckLinkChannels, _cfg.audioSampleType);
+            auto const status = af.reader->readSamples(blockEnd, blockSamples, af.stalled ? 0 : timeoutNs, pcm, sources, _cfg.audioSampleType);
             if (status == MXL_ERR_FLOW_INVALID)
             {
                 markAudioFlowInvalid(slot);
@@ -1503,7 +1642,7 @@ namespace mxldl::channel
             try
             {
                 auto reader = std::make_unique<mxlbridge::AudioReader>(readerDomain(af.cfg.readerDomainPath), af.cfg.flowId.toString());
-                formatChanged = formatChanged || !sameAudioFormat(reader->configInfo(), af.config);
+                formatChanged = formatChanged || (af.configKnown && !sameAudioFormat(reader->configInfo(), af.config));
                 newAudio.emplace_back(slot, std::move(reader));
             }
             catch (std::exception const& e)
@@ -1540,6 +1679,11 @@ namespace mxldl::channel
                 af.reader = std::move(reader);
                 af.flowInvalid = false;
                 af.stalled = false;
+                if (!af.configKnown)
+                {
+                    af.config = af.reader->configInfo();
+                    af.configKnown = true;
+                }
                 if (_sync)
                 {
                     _sync->addReader(af.reader->handle());

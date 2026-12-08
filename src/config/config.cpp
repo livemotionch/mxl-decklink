@@ -624,6 +624,29 @@ namespace mxldl::config
             return parseChannel(remappedEnv, 0, "CH0_");
         }
 
+        /// §3.4.1: every output with audio gets OUTPUT_AUDIO_FLOWS audio
+        /// receivers; slots past its CHx_AFn_* are unassigned (nil flow, no
+        /// routing-matrix entry) until an IS-05 activation connects them.
+        void addOutputAudioSlots(Config& cfg)
+        {
+            for (auto& ch : cfg.channels)
+            {
+                if (ch.direction != Direction::Output || !ch.audioEnable)
+                {
+                    continue;
+                }
+                for (int n = static_cast<int>(ch.audioFlows.size()); n < cfg.outputAudioFlows; ++n)
+                {
+                    AudioFlowConfig slot;
+                    slot.index = n;
+                    slot.channelCount = kOutputAudioInputChannels;
+                    slot.label = "ch" + std::to_string(ch.index) + "-audio" + std::to_string(n + 1);
+                    slot.implicitSlot = true;
+                    ch.audioFlows.push_back(std::move(slot));
+                }
+            }
+        }
+
         void validateCrossChannel(Config const& cfg)
         {
             // §4.3: same sub-device index at most once per direction.
@@ -744,6 +767,98 @@ namespace mxldl::config
         return "?";
     }
 
+    bool ChannelConfig::sameExceptLive(ChannelConfig const& o) const
+    {
+        auto a = *this;
+        a.avVideoDelayMs = o.avVideoDelayMs;
+        a.avAudioDelayMs = o.avAudioDelayMs;
+        if (direction == Direction::Output && o.direction == Direction::Output)
+        {
+            a.audioMap = o.audioMap;
+            if (a.audioFlows.size() == o.audioFlows.size())
+            {
+                for (std::size_t i = 0; i < a.audioFlows.size(); ++i)
+                {
+                    if (a.audioFlows[i].index != o.audioFlows[i].index)
+                    {
+                        return false;
+                    }
+                    a.audioFlows[i].flowId = o.audioFlows[i].flowId;
+                    a.audioFlows[i].mxlActive = o.audioFlows[i].mxlActive;
+                    a.audioFlows[i].readerDomainPath = o.audioFlows[i].readerDomainPath;
+                }
+            }
+        }
+        return a == o;
+    }
+
+    std::vector<AudioRoute> effectiveAudioMap(ChannelConfig const& ch)
+    {
+        if (ch.direction != Direction::Output || !ch.audioEnable || ch.audioChannelCount <= 0)
+        {
+            return {};
+        }
+        auto const count = static_cast<std::size_t>(ch.audioChannelCount);
+        if (!ch.audioMap.empty())
+        {
+            auto map = ch.audioMap;
+            map.resize(count);
+            return map;
+        }
+        std::vector<AudioRoute> map(count);
+        for (auto const& af : ch.audioFlows)
+        {
+            for (std::size_t i = 0; i < af.deckLinkChannels.size(); ++i)
+            {
+                int const dl = af.deckLinkChannels[i];
+                if (dl >= 0 && static_cast<std::size_t>(dl) < count && !map[static_cast<std::size_t>(dl)].routed())
+                {
+                    map[static_cast<std::size_t>(dl)] = AudioRoute{af.index, static_cast<int>(i)};
+                }
+            }
+        }
+        return map;
+    }
+
+    void keepRuntimeRoutes(std::vector<ChannelConfig>& next, std::vector<ChannelConfig> const& running)
+    {
+        for (auto& ch : next)
+        {
+            auto const it = std::find_if(running.begin(), running.end(), [&](ChannelConfig const& r) { return r.index == ch.index; });
+            if (it == running.end() || it->direction != Direction::Output || ch.direction != Direction::Output)
+            {
+                continue;
+            }
+            if (ch.videoFlowId == it->videoFlowId)
+            {
+                ch.readerDomainPath = it->readerDomainPath;
+            }
+            if (ch.audioMap.empty() && ch.audioChannelCount == it->audioChannelCount)
+            {
+                ch.audioMap = it->audioMap;
+            }
+            for (auto& af : ch.audioFlows)
+            {
+                for (auto const& old : it->audioFlows)
+                {
+                    if (old.index != af.index)
+                    {
+                        continue;
+                    }
+                    if (af.implicitSlot && old.implicitSlot)
+                    {
+                        af.flowId = old.flowId;
+                        af.mxlActive = old.mxlActive;
+                    }
+                    if (af.flowId == old.flowId)
+                    {
+                        af.readerDomainPath = old.readerDomainPath;
+                    }
+                }
+            }
+        }
+    }
+
     bool globalPartEquals(Config const& a, Config const& b)
     {
         return a.cardId == b.cardId && a.cardName == b.cardName && a.cardIndex == b.cardIndex && a.cardProfile == b.cardProfile &&
@@ -753,7 +868,7 @@ namespace mxldl::config
                a.webPort == b.webPort && a.nmosEnable == b.nmosEnable && a.nmosPort == b.nmosPort && a.nmosLabel == b.nmosLabel &&
                a.nmosSeed == b.nmosSeed && a.nmosTags == b.nmosTags && a.nmosRegistryAddress == b.nmosRegistryAddress &&
                a.nmosRegistryPort == b.nmosRegistryPort && a.nmosQueryAddress == b.nmosQueryAddress && a.nmosQueryPort == b.nmosQueryPort &&
-               a.nmosDnsSd == b.nmosDnsSd && a.nmosResumeConnections == b.nmosResumeConnections && a.nmosHostAddress == b.nmosHostAddress && a.outputDomainId == b.outputDomainId &&
+               a.nmosDnsSd == b.nmosDnsSd && a.nmosResumeConnections == b.nmosResumeConnections && a.outputAudioFlows == b.outputAudioFlows && a.nmosHostAddress == b.nmosHostAddress && a.outputDomainId == b.outputDomainId &&
                a.historyDurationNs == b.historyDurationNs && a.configDir == b.configDir && a.cleanupOnExit == b.cleanupOnExit &&
                a.domainScanPath == b.domainScanPath && a.minHealthyChannels == b.minHealthyChannels &&
                a.signalLossTimeoutS == b.signalLossTimeoutS && a.startupMaxRetries == b.startupMaxRetries &&
@@ -995,6 +1110,10 @@ namespace mxldl::config
         {
             cfg.nmosResumeConnections = parseBool("NMOS_RESUME_CONNECTIONS", *v);
         }
+        if (auto const v = env.get("OUTPUT_AUDIO_FLOWS"); v && !v->empty())
+        {
+            cfg.outputAudioFlows = parseInt("OUTPUT_AUDIO_FLOWS", *v, 1, kMaxOutputAudioFlows);
+        }
         if (auto const v = env.get("NMOS_HOST_ADDRESS"))
         {
             if (!util::isIpLiteral(*v) || *v == "0.0.0.0" || v->rfind("127.", 0) == 0 || *v == "::1")
@@ -1111,6 +1230,7 @@ namespace mxldl::config
         }
 
         validateCrossChannel(cfg);
+        addOutputAudioSlots(cfg);
 
         if (cfg.minHealthyChannels > static_cast<int>(cfg.channels.size()))
         {

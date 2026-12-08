@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "config/config.hpp"
@@ -61,6 +62,37 @@ namespace mxldl::nmosroute
 
     /// One leg per video / audio-flow / ANC endpoint on each configured channel.
     [[nodiscard]] std::vector<Leg> enumerateLegs(config::Config const& cfg, std::uint32_t cardPersistentId);
+
+    // ---- IS-08 Channel Mapping (§3.4.1) --------------------------------
+
+    /// IS-08 input id of output channel `channelIndex`'s audio receiver
+    /// `audioIndex` (AudioFlowConfig::index, 0-based): "ch<x>-audio-<n>",
+    /// n = audioIndex + 1 (the receiver's number). Stable across restarts.
+    [[nodiscard]] std::string channelMapInputId(int channelIndex, int audioIndex);
+
+    /// IS-08 output id of output channel `channelIndex`: "ch<x>".
+    [[nodiscard]] std::string channelMapOutputId(int channelIndex);
+
+    /// (channel index, audio index) of an IS-08 input id, or nothing.
+    [[nodiscard]] std::optional<std::pair<int, int>> parseChannelMapInputId(std::string const& id);
+
+    /// One output channel's entry of an IS-08 map: the input and its
+    /// channel, or nothing (unrouted).
+    struct ChannelMapEntry
+    {
+        std::string input;
+        int channelIndex = 0;
+        bool operator==(ChannelMapEntry const&) const = default;
+    };
+    using ChannelMap = std::vector<std::optional<ChannelMapEntry>>;
+
+    /// The IS-08 map of an output (one entry per DeckLink channel).
+    [[nodiscard]] ChannelMap channelMapOf(config::ChannelConfig const& ch);
+
+    /// Sets `ch.audioMap` from an IS-08 map. An input of another channel,
+    /// or a receiver it does not have, plays silence. Returns an error
+    /// (nothing changed) when the size is not the output's channel count.
+    [[nodiscard]] std::optional<std::string> applyChannelMap(config::ChannelConfig& ch, ChannelMap const& map);
 
     /// Applies one activation to `channels`. On success the matching leg's
     /// flow id, master-enable flag, and (for video and audio receivers) its

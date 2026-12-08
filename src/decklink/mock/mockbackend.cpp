@@ -21,6 +21,17 @@
 //                                    frame's bytes to this file (replaced
 //                                    atomically), so a lab run can check
 //                                    what an output plays
+//   MOCK_PLAYBACK_AUDIO_FILE         playback writes every 25th audio block
+//                                    (interleaved PCM as scheduled) to this
+//                                    file, replaced atomically
+//   MOCK_AUDIO_PATTERN=index         capture writes, instead of the tone, a
+//                                    marker per channel and sample: 32-bit
+//                                    (id << 24) | ((sample & 0xfff) << 12),
+//                                    id = sub-device × 32 + channel + 1
+//                                    (7 bits), sample = the TAI sample index
+//                                    (frame start × 48 kHz + position), so a
+//                                    test can tell which input channel an
+//                                    output channel plays and at which time
 //
 // Interlaced modes: the counter band of the odd frame lines is mid grey, so
 // each field can be told apart in the MXL grains.
@@ -54,6 +65,9 @@ namespace mxldl::dl
             std::int64_t formatChangeAfterFrames = -1;
             std::string formatChangeMode = "HD720p50";
             std::string playbackFrameFile;
+            std::string playbackAudioFile;
+            bool audioPatternIndex = false;
+            int subDeviceIndex = 0; // set per sub-device
             std::vector<int> keySubDevices;
             std::int64_t keyLossAfterFrames = -1;
             std::int64_t keyLossDurationFrames = 50;
@@ -81,6 +95,14 @@ namespace mxldl::dl
             if (auto const v = env("MOCK_PLAYBACK_FRAME_FILE"); v && !v->empty())
             {
                 opt.playbackFrameFile = *v;
+            }
+            if (auto const v = env("MOCK_PLAYBACK_AUDIO_FILE"); v && !v->empty())
+            {
+                opt.playbackAudioFile = *v;
+            }
+            if (auto const v = env("MOCK_AUDIO_PATTERN"); v && *v == "index")
+            {
+                opt.audioPatternIndex = true;
             }
             if (auto const v = env("MOCK_KEY_SUBDEVICES"); v && !v->empty())
             {
@@ -452,7 +474,26 @@ namespace mxldl::dl
                             48000ULL * mode.rateDenominator / static_cast<std::uint64_t>(mode.rateNumerator));
                         double const amplitude = 0.125; // ≈ -18 dBFS
                         std::size_t const chans = static_cast<std::size_t>(_params.audioChannelCount);
-                        if (_params.audioSampleType == config::AudioSampleType::Int32)
+                        if (_options.audioPatternIndex)
+                        {
+                            // Markers instead of the tone (MOCK_AUDIO_PATTERN=index).
+                            std::uint64_t const first = nextEdge / 1000ULL * 48ULL / 1000ULL; // TAI sample index of the frame start
+                            audio32.resize(samples * chans);
+                            audio16.resize(samples * chans);
+                            for (std::size_t i = 0; i < samples; ++i)
+                            {
+                                auto const pos = static_cast<std::uint32_t>((first + i) & 0xfffU);
+                                for (std::size_t c = 0; c < chans; ++c)
+                                {
+                                    auto const id = static_cast<std::uint32_t>((_options.subDeviceIndex * 32 + static_cast<int>(c) + 1) & 0x7f);
+                                    audio32[i * chans + c] = static_cast<std::int32_t>((id << 24) | (pos << 12));
+                                    audio16[i * chans + c] = static_cast<std::int16_t>((id << 8) | (pos & 0xffU));
+                                }
+                            }
+                            audioView.bytes = _params.audioSampleType == config::AudioSampleType::Int32 ? static_cast<void const*>(audio32.data())
+                                                                                                         : static_cast<void const*>(audio16.data());
+                        }
+                        else if (_params.audioSampleType == config::AudioSampleType::Int32)
                         {
                             audio32.resize(samples * chans);
                             for (std::size_t i = 0; i < samples; ++i)
@@ -508,8 +549,9 @@ namespace mxldl::dl
         class MockPlaybackSession final : public IPlaybackSession
         {
         public:
-            MockPlaybackSession(std::shared_ptr<MockSharedStatus> shared, std::string frameFile)
+            MockPlaybackSession(std::shared_ptr<MockSharedStatus> shared, std::string frameFile, std::string audioFile = {})
                 : _frameFile(std::move(frameFile))
+                , _audioFile(std::move(audioFile))
                 , _shared(std::move(shared))
             {}
 
@@ -542,8 +584,19 @@ namespace mxldl::dl
                 return id;
             }
 
-            std::optional<std::string> scheduleAudio(void const* /*pcm*/, std::uint32_t sampleFrames) override
+            std::optional<std::string> scheduleAudio(void const* pcm, std::uint32_t sampleFrames) override
             {
+                if (!_audioFile.empty() && pcm != nullptr && _audioBlocks++ % 25 == 24)
+                {
+                    auto const bytes = static_cast<std::size_t>(sampleFrames) * static_cast<std::size_t>(_params.audioChannelCount) *
+                                       (_params.audioSampleType == config::AudioSampleType::Int32 ? 4U : 2U);
+                    auto const tmp = _audioFile + ".tmp";
+                    {
+                        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+                        out.write(static_cast<char const*>(pcm), static_cast<std::streamsize>(bytes));
+                    }
+                    std::rename(tmp.c_str(), _audioFile.c_str());
+                }
                 _bufferedAudio.fetch_add(sampleFrames);
                 return std::nullopt;
             }
@@ -657,6 +710,8 @@ namespace mxldl::dl
             Params _params;
             PlaybackCallbacks _callbacks;
             std::string _frameFile;
+            std::string _audioFile;
+            std::uint64_t _audioBlocks = 0;
             std::atomic<bool> _running{false};
             std::atomic<std::uint64_t> _nextFrameId{1};
             std::atomic<std::uint32_t> _bufferedFrames{0};
@@ -673,6 +728,7 @@ namespace mxldl::dl
                 : _options(std::move(options))
                 , _shared(std::make_shared<MockSharedStatus>())
             {
+                _options.subDeviceIndex = index;
                 for (int const k : _options.keySubDevices)
                 {
                     _keySource = _keySource || k == index;
@@ -751,7 +807,7 @@ namespace mxldl::dl
 
             std::unique_ptr<IPlaybackSession> openPlayback() override
             {
-                return std::make_unique<MockPlaybackSession>(_shared, _options.playbackFrameFile);
+                return std::make_unique<MockPlaybackSession>(_shared, _options.playbackFrameFile, _options.playbackAudioFile);
             }
 
         private:
