@@ -22,7 +22,7 @@
 ARG MXL_REF=release/v1.1
 ARG MXL_REVISION=218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7
 # mxl-gpu 0.3 (writer-side upload). TODO release: v0.3.0 once tagged.
-ARG MXL_GPU_REF=ac24f3c2c8a053218651e4e6243c6d96b444b67e
+ARG MXL_GPU_REF=v0.3.0
 
 # ---------------------------------------------------------------------------
 # Vue web UI (§7.5) — builds a single-file dist/index.html for embedding.
