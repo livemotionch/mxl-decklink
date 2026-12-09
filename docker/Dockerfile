@@ -14,9 +14,15 @@
 #                         (DECKLINK_LIB_MODE=hostmount). Pass via
 #                         --build-arg or the DESKTOPVIDEO_DEB_URL repository
 #                         secret / variable in the container workflow.
+#   MXL_GPU_REF           livemotionch/mxl-gpu tag or commit whose libmxl-gpu is
+#                         shipped (GPU_FLOWS, SPECIFICATION.md §3.12) and whose
+#                         header the app is built against. The only pin of
+#                         mxl-gpu: change it here (e.g. to v0.3.0) and nowhere else.
 
 ARG MXL_REF=release/v1.1
 ARG MXL_REVISION=218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7
+# mxl-gpu 0.3 (writer-side upload). TODO release: v0.3.0 once tagged.
+ARG MXL_GPU_REF=ac24f3c2c8a053218651e4e6243c6d96b444b67e
 
 # ---------------------------------------------------------------------------
 # Vue web UI (§7.5) — builds a single-file dist/index.html for embedding.
@@ -32,6 +38,7 @@ FROM ubuntu:24.04 AS build
 
 ARG MXL_REF
 ARG MXL_REVISION
+ARG MXL_GPU_REF
 ARG NMOS_CPP_REF=fe303849527394b03bdedc8f161f377fe458bb62
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -64,6 +71,18 @@ RUN git clone --filter=blob:none --branch "${MXL_REF}" https://github.com/dmf-mx
     && cmake --build /tmp/mxl/build -j"$(nproc)" \
     && cmake --install /tmp/mxl/build
 
+# libmxl-gpu (MIT), the library only, installed to /opt/mxl-gpu. No link
+# dependency: the app dlopens it, and it loads libcuda (from the host, through
+# the NVIDIA container runtime) and libmxl at run time. A tag or a commit.
+RUN git -c init.defaultBranch=main init -q /tmp/mxl-gpu \
+    && git -C /tmp/mxl-gpu fetch -q --depth 1 https://github.com/livemotionch/mxl-gpu.git "${MXL_GPU_REF}" \
+    && git -C /tmp/mxl-gpu -c advice.detachedHead=false checkout -q FETCH_HEAD \
+    && cmake -S /tmp/mxl-gpu -B /tmp/mxl-gpu/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DMXL_GPU_BUILD_AGENT=OFF -DMXL_GPU_BUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX=/opt/mxl-gpu \
+    && cmake --build /tmp/mxl-gpu/build \
+    && cmake --install /tmp/mxl-gpu/build \
+    && git -C /tmp/mxl-gpu rev-parse HEAD > /opt/mxl-gpu/REVISION
+
 # Sony nmos-cpp (the MXL transport lives on this commit, not in the Conan package).
 RUN git -c init.defaultBranch=main init /opt/nmos-cpp \
     && git -C /opt/nmos-cpp remote add origin https://github.com/sony/nmos-cpp.git \
@@ -81,6 +100,7 @@ RUN cmake -S /src -B /src/build -G Ninja \
         -DMXL_DECKLINK_NMOS=ON \
         -DNMOS_CPP_DIR=/opt/nmos-cpp/Development \
         -DMXL_DECKLINK_USE_PREBUILT_WEBUI=ON \
+        -DMXL_GPU_INCLUDE_DIR=/opt/mxl-gpu/include \
     && cmake --build /src/build -j"$(nproc)" \
     && LD_LIBRARY_PATH=/opt/mxl/lib /src/build/unit-tests
 
@@ -107,17 +127,25 @@ RUN if [ -n "${DESKTOPVIDEO_DEB_URL}" ]; then \
     fi
 
 COPY --from=build /opt/mxl/lib/ /usr/local/lib/
+COPY --from=build /opt/mxl-gpu/lib/libmxl-gpu.so* /usr/local/lib/
+COPY --from=build /opt/mxl-gpu/REVISION /usr/local/share/mxl-gpu.revision
 COPY --from=build /src/build/mxl-decklink /usr/local/bin/mxl-decklink
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN ldconfig && chmod +x /usr/local/bin/entrypoint.sh
+RUN ldconfig && chmod +x /usr/local/bin/entrypoint.sh \
+    && ldd /usr/local/lib/libmxl-gpu.so.0 | (! grep -q "not found")
+# GPU_FLOWS: with --runtime nvidia (--gpus …) the NVIDIA container runtime
+# mounts libcuda; without it the inputs run without GPU copies.
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
 # Non-root (platform uid/gid 1000). Ubuntu 24.04 already has uid/gid 1000
 # (user ubuntu). The video group is only so the process can open
 # /dev/blackmagic (root:video). No root, no host IPC.
 ARG MXL_REVISION
+ARG MXL_GPU_REF
 LABEL org.opencontainers.image.source="https://github.com/LeeO86/mxl-decklink" \
       org.opencontainers.image.licenses="MIT" \
-      io.dmf.mxl.revision="${MXL_REVISION}"
+      io.dmf.mxl.revision="${MXL_REVISION}" \
+      ch.livemotion.mxl-gpu.ref="${MXL_GPU_REF}"
 RUN if ! getent group 1000 >/dev/null; then groupadd --gid 1000 mxl; fi \
     && if ! getent passwd 1000 >/dev/null; then \
          useradd --uid 1000 --gid 1000 --no-create-home --shell /usr/sbin/nologin mxl; \

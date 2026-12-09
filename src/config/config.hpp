@@ -283,6 +283,11 @@ namespace mxldl::config
         /// Audio receivers per output channel (OUTPUT_AUDIO_FLOWS, 1..16):
         /// CHx_AFn_* slots are added up to this count, unassigned (§3.4.1).
         int outputAudioFlows = 8;
+        /// GPU_FLOWS (§3.12): `off`, `auto`, a CUDA ordinal or a GPU UUID.
+        /// Inputs' video flows upload each grain into their mxl-gpu copy
+        /// on that GPU before the host commit. Validated at load
+        /// (mxlbridge::parseGpuSelector).
+        std::string gpuFlows = "off";
         /// IP literal announced in IS-04/IS-05. Empty means the first
         /// non-loopback IPv4, resolved at startup when NMOS is enabled.
         std::string nmosHostAddress;

@@ -46,6 +46,8 @@ LD_LIBRARY_PATH=/opt/mxl/lib ./build/unit-tests
 LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/smoke.sh build/mxl-decklink
 # fill+key input (mock key sub-device, checks the v210a key plane)
 LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/fillkey-smoke.sh build/mxl-decklink
+# GPU_FLOWS (mxl-gpu copies; without a GPU: validated, reported unavailable)
+LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/gpu-smoke.sh build/mxl-decklink
 # BCP-007-03 node (only when the binary was built with MXL_DECKLINK_NMOS)
 LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/nmos-smoke.sh build/mxl-decklink
 # output audio from several flows + IS-08 (mock card markers)

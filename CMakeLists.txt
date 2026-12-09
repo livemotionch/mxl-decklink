@@ -130,6 +130,7 @@ add_library(mxl-decklink-core STATIC
     src/mxlbridge/audiowriter.cpp
     src/mxlbridge/audioreader.cpp
     src/mxlbridge/ancwriter.cpp
+    src/mxlbridge/gpucopy.cpp
     src/decklink/devicemanager.cpp
     src/decklink/diagnose.cpp
     src/decklink/sdk/sdkbackend.cpp
@@ -145,12 +146,18 @@ add_library(mxl-decklink-core STATIC
     src/ops/housekeeping.cpp
     src/ops/webapi.cpp
 )
+# GPU copies (GPU_FLOWS, §3.12): libmxl-gpu is dlopened at run time, only its
+# header is needed here. The image builds against the header of the
+# MXL_GPU_REF it ships (docker/Dockerfile); other builds use the vendored copy.
+set(MXL_GPU_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mxl-gpu/include" CACHE PATH "Directory holding mxl-gpu/gpu.h")
 target_include_directories(mxl-decklink-core PUBLIC src third_party ${CMAKE_CURRENT_BINARY_DIR}/generated)
+target_include_directories(mxl-decklink-core PRIVATE ${MXL_GPU_INCLUDE_DIR})
 target_link_libraries(mxl-decklink-core
     PUBLIC
         mxl::mxl
         decklink-dispatch
         Threads::Threads
+        ${CMAKE_DL_LIBS}
 )
 
 add_executable(mxl-decklink src/main.cpp)
@@ -215,6 +222,7 @@ if(MXL_DECKLINK_BUILD_TESTS)
         tests/unit/test_fillkey.cpp
         tests/unit/test_avdelay.cpp
         tests/unit/test_output_audio.cpp
+        tests/unit/test_gpucopy.cpp
     )
     target_link_libraries(unit-tests PRIVATE mxl-decklink-core)
     add_test(NAME unit-tests COMMAND unit-tests)

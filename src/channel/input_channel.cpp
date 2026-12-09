@@ -99,6 +99,17 @@ namespace mxldl::channel
             _avAudioGauge->set(0);
         }
 
+        if (auto const sel = mxlbridge::parseGpuSelector(globalCfg.gpuFlows); sel && sel->enabled())
+        {
+            // GPU_FLOWS (§3.12): the video flow's GPU copy.
+            _gpuSelector = *sel;
+            _gpuMetrics.uploading = &metrics.gauge("mxl_decklink_gpu_copy_uploading", "GPU_FLOWS: grains uploaded into the GPU copy (1: it has readers)", labels);
+            _gpuMetrics.uploads = &metrics.counter("mxl_decklink_gpu_copy_uploads_total", "GPU_FLOWS: grains published in the GPU copy before their host commit", labels);
+            _gpuMetrics.errors = &metrics.counter("mxl_decklink_gpu_copy_errors_total", "GPU_FLOWS: GPU errors (the copy of that flow goes off)", labels);
+            _gpuMetrics.uploadSeconds = &metrics.histogram("mxl_decklink_gpu_copy_upload_seconds", "GPU_FLOWS: begin → GPU commit of a grain (upload)",
+                ops::Registry::latencyBuckets(), labels);
+        }
+
         if (_cfg.isFillKey())
         {
             _keyMissingTotal = &metrics.counter("mxl_decklink_key_missing_total", "Fill+key: fills written with a transparent key (no key in time)", labels);
@@ -477,6 +488,10 @@ namespace mxldl::channel
             vp.withAlpha = _cfg.isFillKey();
             vp.premultipliedAlpha = _cfg.isPremultipliedFlow();
             _videoWriter = std::make_unique<mxlbridge::VideoWriter>(_domain, vp, _cfg.commitBatchHintVideo);
+            if (_gpuSelector.enabled())
+            {
+                _videoWriter->enableGpuCopy(_gpuSelector, _cfg.label, _gpuStatus, _gpuMetrics);
+            }
 
             // §4.2 deviation note (IMPLEMENTATION_PLAN.md §3): the actual ring
             // depth is governed by the domain history duration.
@@ -773,6 +788,7 @@ namespace mxldl::channel
             frameRowBytes = dstRowBytes;
         }
         std::uint64_t grains = 1;
+        _videoWriter->setFrameArrival(callbackStart);
         if (fields)
         {
             grains = 2;
@@ -987,6 +1003,7 @@ namespace mxldl::channel
         auto const commitStart = util::taiNowNs();
         mxlStatus status;
         std::uint64_t grains = 1;
+        _videoWriter->setFrameArrival(fill.stamp.arrivalNs);
         if (_writerInterlaced)
         {
             // Both planes of each field (util/interlace.hpp).

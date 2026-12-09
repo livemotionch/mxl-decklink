@@ -50,6 +50,11 @@ MXL v1.1 API rather than the spec's paraphrase of it).
   `restart_required`. Unauthenticated by design — keep it on protected
   networks or set `WEB_ENABLE=false` (health/metrics remain). Structured JSON
   logging.
+- **GPU copies** (Livemotion, `GPU_FLOWS`, spec §3.12): an input's video flow
+  uploads each grain into its [mxl-gpu](https://github.com/livemotionch/mxl-gpu)
+  copy and publishes it there before the host commit (a native writer, in
+  step with the host grains), while a GPU reader (mixer, multiviewer, replay)
+  reads it. See "GPU copies" below.
 - **NMOS**: the container image and CI link Sony nmos-cpp. With
   `NMOS_ENABLE=true` the process is an AMWA IS-04 v1.3 / IS-05 v1.2 node for
   MXL ([BCP-007-03](https://specs.amwa.tv/bcp-007-03/)). Input channels are MXL
@@ -291,6 +296,29 @@ CH0_AF0_MAP=0,1 \
 ./build/mxl-decklink
 ```
 
+### GPU copies (`GPU_FLOWS`, Livemotion)
+
+`GPU_FLOWS=auto` (or a CUDA ordinal, or a GPU UUID from `nvidia-smi -L`) makes
+every input's video flow the native writer of its mxl-gpu copy: each complete
+grain is uploaded from the host grain into the copy (byte for byte, v210 or
+v210a) and published there **before** the host grain is committed, so GPU
+readers at read offset 1 never wait for an agent's later copy, and
+mxl-gpu-agent keeps out of these flows. Nothing is uploaded while the copy has
+no reader. Default `off`.
+
+```bash
+docker run --runtime nvidia --gpus all -e GPU_FLOWS=auto ... ghcr.io/livemotionch/mxl-decklink:<version>
+```
+
+The image ships `libmxl-gpu.so.0` (built from `MXL_GPU_REF` in
+`docker/Dockerfile`, the only mxl-gpu pin) and loads it and libcuda at run
+time: without the NVIDIA runtime, the copy is `unavailable` and the inputs
+run as with `off`. A GPU error turns the copy of that flow off (logged once);
+the host grains are never affected. Each upload delays the host commit by its
+duration (`upload_ms`). `/statusz` and `/api/status` show `gpu_copy` per input
+(state, readers, uploads/s, upload ms, errors), `/metrics` has
+`mxl_decklink_gpu_copy_*`.
+
 ### First deploy (empty config)
 
 No card selector and no `CHx_*` variables are required to bring the process up.
@@ -395,6 +423,8 @@ LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/smoke.sh build/mxl-decklink
 LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/fillkey-smoke.sh build/mxl-decklink
 # BCP-007-03 node (binary built with -DMXL_DECKLINK_NMOS=ON)
 LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/nmos-smoke.sh build/mxl-decklink
+# GPU_FLOWS: validation, the copy reported; with MXL_GPU_TEST=<mxl-gpu-test> and a GPU, a reader at offset 1
+LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/gpu-smoke.sh build/mxl-decklink
 # output audio from several flows: IS-04 receivers, IS-08 map, media through the mock card
 LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/output-audio-smoke.sh build/mxl-decklink
 # AMWA nmos-testing IS-08-01 against the node (needs docker and host networking)

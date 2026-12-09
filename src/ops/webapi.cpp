@@ -12,6 +12,7 @@
 #include <mxl/mxl.h>
 
 #include "mxlbridge/domainscan.hpp"
+#include "mxlbridge/gpucopy.hpp"
 #include "ops/webui_generated.hpp"
 #include "util/logging.hpp"
 #include "util/taiclock.hpp"
@@ -394,6 +395,8 @@ namespace mxldl::ops
             {
                 out << ",\"key_subdevice_index\":null,\"key_signal_locked\":null,\"key_premultiplied\":null,\"key_straighten\":null,\"flow_alpha\":null,\"key_missing\":null";
             }
+            // GPU_FLOWS (§3.12): inputs' GPU copy; null for outputs.
+            out << ",\"gpu_copy\":" << (v.gpuCopy ? mxlbridge::gpuCopyJson(*v.gpuCopy) : std::string("null"));
             appendAudioJson(out, v, &flowById);
             out << "}";
         }

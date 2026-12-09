@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "health.hpp"
 
+#include "mxlbridge/gpucopy.hpp"
 #include "util/logging.hpp"
 #include "util/taiclock.hpp"
 
@@ -105,6 +106,10 @@ namespace mxldl::ops
                 body += ",\"key_signal_locked\":" + std::string(v.keySignalLocked ? "true" : "false");
                 body += ",\"key_missing\":" + std::to_string(v.keyMissing);
                 body += std::string(",\"flow_alpha\":") + (v.cfg.isPremultipliedFlow() ? "\"premultiplied\"" : "\"straight\"");
+            }
+            if (v.gpuCopy)
+            {
+                body += ",\"gpu_copy\":" + mxlbridge::gpuCopyJson(*v.gpuCopy);
             }
             body += ",\"reconnects\":" + std::to_string(v.reconnects);
             body += ",\"grains_committed\":" + std::to_string(v.grainsCommitted);

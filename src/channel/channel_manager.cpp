@@ -299,6 +299,7 @@ namespace mxldl::channel
             if (entry.input)
             {
                 status = &entry.input->status();
+                v.gpuCopy = entry.input->gpuCopy();
             }
             else if (entry.output)
             {

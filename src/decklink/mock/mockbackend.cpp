@@ -154,6 +154,14 @@ namespace mxldl::dl
 
             for (std::uint32_t y = 0; y < height; ++y)
             {
+                // The bars' rows are all alike: the first one is drawn, the
+                // others copied (1080p: ~0.5 ms instead of ~9 ms after the
+                // frame's edge, which delayed every frame's delivery).
+                if (y > 0 && y < counterBandStart)
+                {
+                    std::memcpy(frame.data() + static_cast<std::size_t>(y) * rowBytes, frame.data(), rowBytes);
+                    continue;
+                }
                 auto* row = reinterpret_cast<std::uint32_t*>(frame.data() + static_cast<std::size_t>(y) * rowBytes);
                 std::uint32_t word = 0;
                 // Component sequence Cb Y Cr Y Cb Y Cr Y…, 3 components/word.

@@ -76,6 +76,8 @@ namespace mxldl::channel
             std::uint32_t bufferedVideoFrames = 0;
             std::string activeVideoFlowId;
             std::string activeModeName;
+            /// Inputs: the video flow's GPU copy (GPU_FLOWS, §3.12).
+            std::optional<mxlbridge::GpuCopyView> gpuCopy;
         };
 
         [[nodiscard]] std::vector<ChannelView> channels() const;

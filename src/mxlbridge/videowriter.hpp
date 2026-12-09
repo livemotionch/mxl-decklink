@@ -2,8 +2,10 @@
 // Video grain writing (SPECIFICATION.md §2.3).
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 
 #include <mxl/flow.h>
@@ -12,6 +14,7 @@
 
 #include "mxlbridge/domain.hpp"
 #include "mxlbridge/flowdef.hpp"
+#include "mxlbridge/gpucopy.hpp"
 
 namespace mxldl::mxlbridge
 {
@@ -65,6 +68,19 @@ namespace mxldl::mxlbridge
         /// valid (a writer that commits slice by slice; tests).
         mxlStatus writePartial(std::uint64_t grainIndex, std::uint8_t const* frameData, std::size_t frameBytes, std::uint16_t validSlices);
 
+        /// GPU_FLOWS (§3.12): this flow becomes the native writer of its
+        /// mxl-gpu copy on that GPU. Every complete grain is uploaded and
+        /// published in the copy before its host commit (while the copy has
+        /// readers). Call once, right after construction.
+        void enableGpuCopy(GpuSelector const& selector, std::string const& label, std::shared_ptr<GpuCopyStatus> status, GpuCopyMetrics metrics);
+
+        /// TAI time the frame being written arrived from the card (GPU copy
+        /// statistics only; 0 = unknown).
+        void setFrameArrival(std::uint64_t taiNs)
+        {
+            _arrivalNs.store(taiNs, std::memory_order_relaxed);
+        }
+
         [[nodiscard]] mxlRational grainRate() const
         {
             return _configInfo.common.grainRate;
@@ -86,6 +102,10 @@ namespace mxldl::mxlbridge
         }
 
     private:
+        /// Commits `info` (payload `payload`): a complete, valid grain goes
+        /// into the GPU copy first (in step), anything else beats its heart.
+        mxlStatus commit(std::uint64_t grainIndex, mxlGrainInfo& info, std::uint8_t const* payload);
+
         Domain& _domain;
         std::uint32_t _width = 0;
         bool _withAlpha = false;
@@ -93,5 +113,8 @@ namespace mxldl::mxlbridge
         mxlFlowConfigInfo _configInfo{};
         std::size_t _grainPayloadSize = 0;
         std::string _flowIdString;
+        // Destroyed before the flow writer (it page-locked the host grains).
+        std::unique_ptr<GpuCopy> _gpu;
+        std::atomic<std::uint64_t> _arrivalNs{0};
     };
 }

@@ -48,6 +48,13 @@ namespace mxldl::channel
             return _status;
         }
 
+        /// GPU_FLOWS (§3.12): the video flow's GPU copy; state "off" when
+        /// GPU_FLOWS=off.
+        [[nodiscard]] mxlbridge::GpuCopyView gpuCopy() const
+        {
+            return _gpuStatus->get();
+        }
+
         [[nodiscard]] config::ChannelConfig const& channelConfig() const
         {
             return _cfg;
@@ -136,6 +143,12 @@ namespace mxldl::channel
         std::uint64_t _keyRetryAtNs = 0;
         util::HardwareClockCalibrator _hwCalibrator;
         std::atomic<bool> _useHardwareTimestamps{false};
+
+        // GPU_FLOWS (§3.12): the video flow's GPU copy (owned by the video
+        // writer; its status outlives it).
+        mxlbridge::GpuSelector _gpuSelector;
+        std::shared_ptr<mxlbridge::GpuCopyStatus> _gpuStatus = std::make_shared<mxlbridge::GpuCopyStatus>();
+        mxlbridge::GpuCopyMetrics _gpuMetrics;
 
         // A/V sync (§3.11): the delays in effect (capture thread).
         std::shared_ptr<AvDelayControl> _av;

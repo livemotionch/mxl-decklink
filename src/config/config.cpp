@@ -8,6 +8,7 @@
 
 #include <picojson/picojson.h>
 
+#include "mxlbridge/gpucopy.hpp"
 #include "util/hostaddr.hpp"
 #include "util/threading.hpp"
 
@@ -868,7 +869,7 @@ namespace mxldl::config
                a.webPort == b.webPort && a.nmosEnable == b.nmosEnable && a.nmosPort == b.nmosPort && a.nmosLabel == b.nmosLabel &&
                a.nmosSeed == b.nmosSeed && a.nmosTags == b.nmosTags && a.nmosRegistryAddress == b.nmosRegistryAddress &&
                a.nmosRegistryPort == b.nmosRegistryPort && a.nmosQueryAddress == b.nmosQueryAddress && a.nmosQueryPort == b.nmosQueryPort &&
-               a.nmosDnsSd == b.nmosDnsSd && a.nmosResumeConnections == b.nmosResumeConnections && a.outputAudioFlows == b.outputAudioFlows && a.nmosHostAddress == b.nmosHostAddress && a.outputDomainId == b.outputDomainId &&
+               a.nmosDnsSd == b.nmosDnsSd && a.nmosResumeConnections == b.nmosResumeConnections && a.outputAudioFlows == b.outputAudioFlows && a.gpuFlows == b.gpuFlows && a.nmosHostAddress == b.nmosHostAddress && a.outputDomainId == b.outputDomainId &&
                a.historyDurationNs == b.historyDurationNs && a.configDir == b.configDir && a.cleanupOnExit == b.cleanupOnExit &&
                a.domainScanPath == b.domainScanPath && a.minHealthyChannels == b.minHealthyChannels &&
                a.signalLossTimeoutS == b.signalLossTimeoutS && a.startupMaxRetries == b.startupMaxRetries &&
@@ -1113,6 +1114,14 @@ namespace mxldl::config
         if (auto const v = env.get("OUTPUT_AUDIO_FLOWS"); v && !v->empty())
         {
             cfg.outputAudioFlows = parseInt("OUTPUT_AUDIO_FLOWS", *v, 1, kMaxOutputAudioFlows);
+        }
+        if (auto const v = env.get("GPU_FLOWS"); v && !v->empty())
+        {
+            if (!mxlbridge::parseGpuSelector(*v))
+            {
+                fail("GPU_FLOWS: must be off, auto, a CUDA ordinal (0-63) or a GPU UUID (GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)");
+            }
+            cfg.gpuFlows = *v;
         }
         if (auto const v = env.get("NMOS_HOST_ADDRESS"))
         {

@@ -49,10 +49,44 @@ namespace mxldl::mxlbridge
 
     VideoWriter::~VideoWriter()
     {
+        _gpu.reset();
         if (_writer != nullptr)
         {
             ::mxlReleaseFlowWriter(_domain.instance(), _writer);
         }
+    }
+
+    void VideoWriter::enableGpuCopy(GpuSelector const& selector, std::string const& label, std::shared_ptr<GpuCopyStatus> status, GpuCopyMetrics metrics)
+    {
+        if (!selector.enabled() || _gpu)
+        {
+            return;
+        }
+        _gpu = std::make_unique<GpuCopy>(selector, _domain.path(), _flowIdString, _grainPayloadSize, _configInfo.common.grainRate, label, std::move(status),
+            metrics);
+    }
+
+    mxlStatus VideoWriter::commit(std::uint64_t grainIndex, mxlGrainInfo& info, std::uint8_t const* payload)
+    {
+        if (!_gpu)
+        {
+            return ::mxlFlowWriterCommitGrain(_writer, &info);
+        }
+        bool const complete = (info.flags & MXL_GRAIN_FLAG_INVALID) == 0 && info.validSlices >= info.totalSlices;
+        if (complete)
+        {
+            _gpu->beforeHostCommit(grainIndex, payload, info.grainSize, _arrivalNs.load(std::memory_order_relaxed));
+        }
+        else
+        {
+            _gpu->heartbeatOnly();
+        }
+        auto const status = ::mxlFlowWriterCommitGrain(_writer, &info);
+        if (complete)
+        {
+            _gpu->afterHostCommit(grainIndex);
+        }
+        return status;
     }
 
     mxlStatus VideoWriter::writeFrame(std::uint64_t grainIndex, std::uint8_t const* frameData, std::size_t frameBytes)
@@ -68,8 +102,7 @@ namespace mxldl::mxlbridge
         std::memcpy(payload, frameData, n);
         info.flags = 0;
         info.validSlices = info.totalSlices;
-        status = ::mxlFlowWriterCommitGrain(_writer, &info);
-        return status;
+        return commit(grainIndex, info, payload);
     }
 
     mxlStatus VideoWriter::writeField(std::uint64_t grainIndex, std::uint8_t const* frameData, std::size_t frameRowBytes, std::uint32_t frameHeight,
@@ -89,7 +122,7 @@ namespace mxldl::mxlbridge
         util::extractField(frameData, frameRowBytes, static_cast<std::uint32_t>(fieldRows * 2), parity, payload, lineBytes);
         info.flags = 0;
         info.validSlices = info.totalSlices;
-        return ::mxlFlowWriterCommitGrain(_writer, &info);
+        return commit(grainIndex, info, payload);
     }
 
     mxlStatus VideoWriter::writeGrain(std::uint64_t grainIndex, std::function<void(GrainPlanes const&)> const& write)
@@ -118,7 +151,7 @@ namespace mxldl::mxlbridge
         write(planes);
         info.flags = 0;
         info.validSlices = info.totalSlices;
-        return ::mxlFlowWriterCommitGrain(_writer, &info);
+        return commit(grainIndex, info, payload);
     }
 
     mxlStatus VideoWriter::writeFrameWithKey(std::uint64_t grainIndex, std::uint8_t const* fill, std::size_t fillBytes, std::uint8_t const* key,
@@ -150,7 +183,7 @@ namespace mxldl::mxlbridge
         std::memcpy(payload, frameData, n);
         info.flags = 0;
         info.validSlices = validSlices < info.totalSlices ? validSlices : info.totalSlices;
-        return ::mxlFlowWriterCommitGrain(_writer, &info);
+        return commit(grainIndex, info, payload);
     }
 
     mxlStatus VideoWriter::writeInvalid(std::uint64_t grainIndex)
@@ -163,7 +196,6 @@ namespace mxldl::mxlbridge
             return status;
         }
         info.flags = MXL_GRAIN_FLAG_INVALID;
-        status = ::mxlFlowWriterCommitGrain(_writer, &info);
-        return status;
+        return commit(grainIndex, info, payload);
     }
 }
