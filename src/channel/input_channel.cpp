@@ -77,6 +77,18 @@ namespace mxldl::channel
         _reconnectTotal = &metrics.counter("mxl_decklink_reconnect_total", "Channel reconnect attempts", labels);
         _grainsCommitted = &metrics.counter("mxl_decklink_grains_committed_total", "MXL grains committed", labels);
         _grainsWrittenBytes = &metrics.counter("mxl_decklink_grains_written_bytes_total", "Bytes written into MXL grains", labels);
+        {
+            auto skipLabels = labels;
+            skipLabels.emplace_back("kind", "skipped");
+            auto repeatLabels = labels;
+            repeatLabels.emplace_back("kind", "repeated");
+            char const* const help = "Frames that slipped against the TAI grid (§3.5): an index skipped (its slot filled with the frame) or repeated (the frame dropped)";
+            _slipsSkipped = &metrics.counter("mxl_decklink_frame_slips_total", help, skipLabels);
+            _slipsRepeated = &metrics.counter("mxl_decklink_frame_slips_total", help, repeatLabels);
+        }
+        _hwClockRateGauge = &metrics.gauge("mxl_decklink_hw_clock_rate_ppm", "Measured rate of CLOCK_TAI against the card's hardware clock in ppm (§3.5)", labels);
+        _hwClockCorrectionGauge =
+            &metrics.gauge("mxl_decklink_hw_clock_correction_ns", "Offset error slewed out at the last hardware clock recalibration in ns (§3.5)", labels);
         _stateGauge = &metrics.gauge("mxl_decklink_channel_state", "Channel state (0=init 1=healthy 2=degraded 3=failed)", labels);
         _signalLockGauge = &metrics.gauge("mxl_decklink_signal_lock", "Input signal lock (0/1)", labels);
         _headIndexGauge = &metrics.gauge("mxl_decklink_ringbuffer_head_index", "Last committed grain index", labels);
@@ -364,6 +376,7 @@ namespace mxldl::channel
             }
 
             _audioIndexValid = false;
+            _frameIndex.reset();
             _streamingUp.store(true);
             setState(State::Healthy);
             log::info("input_channel_started",
@@ -694,6 +707,7 @@ namespace mxldl::channel
         {
             log::info("signal_restored", {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}});
             _audioIndexValid = false;
+            _frameIndex.reset();
         }
         _status.signalLocked.store(true);
         if (_status.state.load() == State::Degraded)
@@ -731,7 +745,30 @@ namespace mxldl::channel
         // grain 2k, the second to 2k + 1.
         bool const fields = _currentMode.interlaced;
         mxlRational const frameRate{_currentMode.rateNumerator, _currentMode.rateDenominator};
-        auto const frameIndex = util::frameStartIndex(frameRate, tai);
+        // Steady (§3.5, util/frameindex.hpp): the index after the previous
+        // frame's unless the frame really slipped against the TAI grid.
+        auto const indexed = _frameIndex.next(frameRate, tai);
+        auto const frameIndex = indexed.index;
+        // A slip: one or two indexes skipped are filled with this frame (a
+        // repeated picture and sound, never an invalid grain); a repeated
+        // index drops the frame and its sound.
+        constexpr std::int64_t kMaxFilledFrames = 2;
+        bool const repeated = indexed.kind == util::FrameIndexTracker::Kind::Slip && indexed.step <= 0;
+        std::uint64_t const fillFrames =
+            indexed.kind == util::FrameIndexTracker::Kind::Slip && indexed.step > 1 && indexed.step <= 1 + kMaxFilledFrames
+                ? static_cast<std::uint64_t>(indexed.step - 1)
+                : 0;
+        if (indexed.kind == util::FrameIndexTracker::Kind::Slip)
+        {
+            (repeated ? _slipsRepeated : _slipsSkipped)->inc();
+            log::warn("input_frame_slip",
+                {
+                    {"channel_index", _cfg.index},
+                    {"step", indexed.step},
+                    {"frame_index", frameIndex},
+                    {"filled", fillFrames},
+                });
+        }
         std::uint64_t grainIndex = fields ? 2 * frameIndex : frameIndex; // interlaced: the first field's grain
         // A/V sync (§3.11): the video stamped later by whole frames (both
         // fields of an interlaced frame). Fill+key and ANC follow this index.
@@ -787,33 +824,49 @@ namespace mxldl::channel
             frame = _conversionBuffer.data();
             frameRowBytes = dstRowBytes;
         }
-        std::uint64_t grains = 1;
+        std::uint64_t const grainsPerFrame = fields ? 2 : 1;
         _videoWriter->setFrameArrival(callbackStart);
-        if (fields)
-        {
-            grains = 2;
-            auto const first = util::fieldParity(grainIndex, _currentMode.bottomFieldFirst);
-            status = _videoWriter->writeField(grainIndex, frame, frameRowBytes, video.height, first);
-            if (status == MXL_STATUS_OK)
+        auto writeAt = [&](std::uint64_t index) {
+            if (fields)
             {
-                status = _videoWriter->writeField(grainIndex + 1, frame, frameRowBytes, video.height, first ^ 1U);
+                auto const first = util::fieldParity(index, _currentMode.bottomFieldFirst);
+                auto st = _videoWriter->writeField(index, frame, frameRowBytes, video.height, first);
+                if (st == MXL_STATUS_OK)
+                {
+                    st = _videoWriter->writeField(index + 1, frame, frameRowBytes, video.height, first ^ 1U);
+                }
+                return st;
+            }
+            return _videoWriter->writeFrame(index, frame, frameRowBytes * video.height);
+        };
+        // The skipped slots first (forward only: never below what is written).
+        std::uint64_t grains = 0;
+        status = MXL_STATUS_OK;
+        for (std::uint64_t f = fillFrames; f > 0 && status == MXL_STATUS_OK; --f)
+        {
+            auto const fillIndex = grainIndex - f * grainsPerFrame;
+            if (_videoGrainEnd == 0 || fillIndex >= _videoGrainEnd)
+            {
+                status = writeAt(fillIndex);
+                grains += status == MXL_STATUS_OK ? grainsPerFrame : 0;
             }
         }
-        else
+        if (status == MXL_STATUS_OK)
         {
-            status = _videoWriter->writeFrame(grainIndex, frame, frameRowBytes * video.height);
+            status = writeAt(grainIndex);
         }
 
         if (status == MXL_STATUS_OK)
         {
+            grains += grainsPerFrame;
             auto const commitEnd = util::taiNowNs();
             _commitLatency->observe(static_cast<double>(commitEnd - commitStart) / 1e9);
             _grainsCommitted->inc(static_cast<double>(grains));
             _grainsWrittenBytes->inc(static_cast<double>(grains * _videoWriter->grainPayloadSize()));
             _status.grainsCommitted.fetch_add(grains);
             _status.lastFrameTaiNs.store(tai);
-            _headIndexGauge->set(static_cast<double>(grainIndex + grains - 1));
-            _videoGrainEnd = grainIndex + grains;
+            _headIndexGauge->set(static_cast<double>(grainIndex + grainsPerFrame - 1));
+            _videoGrainEnd = grainIndex + grainsPerFrame;
         }
         else
         {
@@ -825,7 +878,7 @@ namespace mxldl::channel
         }
 
         // Audio (§3.4): deinterleave + float conversion into each mapped flow.
-        if (audio != nullptr && !_audioFlows.empty())
+        if (audio != nullptr && !_audioFlows.empty() && !repeated)
         {
             // The packet's samples are those of this frame: they end at the
             // sample index of the frame after it (the TAI grid of the video,
@@ -836,6 +889,27 @@ namespace mxldl::channel
             // the TAI grid (a frame repeated or skipped: an input not locked
             // to the TAI clock), the audio follows the video at once.
             auto const halfFrame = (util::audioSampleIndexOfFrame(frameRate, frameIndex + 1) - util::audioSampleIndexOfFrame(frameRate, frameIndex)) / 2;
+            auto const deckChannels = static_cast<std::size_t>(_cfg.audioChannelCount);
+            auto writeAudio = [&](std::uint64_t endIndex) {
+                for (auto& afw : _audioFlows)
+                {
+                    if (!afw.writer)
+                    {
+                        continue;
+                    }
+                    auto const audioStatus = afw.writer->writeSamples(endIndex, audio->bytes, audio->sampleFrames, deckChannels,
+                        afw.cfg.deckLinkChannels, _cfg.audioSampleType);
+                    if (audioStatus != MXL_STATUS_OK)
+                    {
+                        log::debug("audio_write_failed",
+                            {
+                                {"channel_index", _cfg.index},
+                                {"audio_flow_index", afw.cfg.index},
+                                {"status", static_cast<int>(audioStatus)},
+                            });
+                    }
+                }
+            };
             if (!_audioIndexValid)
             {
                 _nextAudioEndIndex = nowEnd;
@@ -843,6 +917,13 @@ namespace mxldl::channel
             }
             else
             {
+                // The frames filled into skipped slots (§3.5) carry this
+                // packet too: the sound continues without a hole.
+                for (std::uint64_t f = 0; f < fillFrames; ++f)
+                {
+                    _nextAudioEndIndex += audio->sampleFrames;
+                    writeAudio(_nextAudioEndIndex);
+                }
                 _nextAudioEndIndex += audio->sampleFrames;
                 // Resync when the packets drift from the frame's samples by
                 // half a frame or more (§3.4: no rate compensation, but
@@ -859,25 +940,7 @@ namespace mxldl::channel
                     _nextAudioEndIndex = nowEnd;
                 }
             }
-            auto const deckChannels = static_cast<std::size_t>(_cfg.audioChannelCount);
-            for (auto& afw : _audioFlows)
-            {
-                if (!afw.writer)
-                {
-                    continue;
-                }
-                auto const audioStatus = afw.writer->writeSamples(_nextAudioEndIndex, audio->bytes, audio->sampleFrames, deckChannels,
-                    afw.cfg.deckLinkChannels, _cfg.audioSampleType);
-                if (audioStatus != MXL_STATUS_OK)
-                {
-                    log::debug("audio_write_failed",
-                        {
-                            {"channel_index", _cfg.index},
-                            {"audio_flow_index", afw.cfg.index},
-                            {"status", static_cast<int>(audioStatus)},
-                        });
-                }
-            }
+            writeAudio(_nextAudioEndIndex);
         }
 
         // ANC (§2.3): RFC 8331 grain aligned with the video grain index.
@@ -1114,6 +1177,7 @@ namespace mxldl::channel
         }
 
         _audioIndexValid = false;
+        _frameIndex.reset();
         _status.setActiveVideoFlowId(newVideoId.toString());
 
         if (_runtimeFlows)
@@ -1168,7 +1232,8 @@ namespace mxldl::channel
         }
         _signalLockGauge->set(_capture->signalLocked() ? 1.0 : 0.0);
 
-        // §3.5: rolling recalibration every 60 s with a 1 ms gate.
+        // §3.5: rolling recalibration every 10 s; the rate tracked, the
+        // offset error slewed out (never stepped below 50 ms).
         if (_useHardwareTimestamps.load())
         {
             auto const now = util::taiNowNs();
@@ -1176,7 +1241,11 @@ namespace mxldl::channel
             {
                 if (auto const hwNow = _capture->hardwareClockNowNs())
                 {
-                    _hwCalibrator.calibrate(*hwNow, util::taiNowNs());
+                    if (auto const error = _hwCalibrator.calibrate(*hwNow, util::taiNowNs()))
+                    {
+                        _hwClockCorrectionGauge->set(static_cast<double>(*error));
+                    }
+                    _hwClockRateGauge->set(_hwCalibrator.ratePpm());
                 }
             }
         }

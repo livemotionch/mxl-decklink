@@ -114,6 +114,7 @@ add_library(mxl-decklink-core STATIC
     src/util/v210.cpp
     src/util/fillkey.cpp
     src/util/interlace.cpp
+    src/util/frameindex.cpp
     src/util/audioconv.cpp
     src/util/anc.cpp
     src/util/uuid.cpp
@@ -218,6 +219,7 @@ if(MXL_DECKLINK_BUILD_TESTS)
         tests/unit/test_flowsync.cpp
         tests/unit/test_flow_reopen.cpp
         tests/unit/test_interlace.cpp
+        tests/unit/test_frameindex.cpp
         tests/unit/test_diagnose.cpp
         tests/unit/test_fillkey.cpp
         tests/unit/test_avdelay.cpp

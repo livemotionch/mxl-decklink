@@ -23,6 +23,7 @@
 #include "mxlbridge/domain.hpp"
 #include "mxlbridge/videowriter.hpp"
 #include "ops/metrics.hpp"
+#include "util/frameindex.hpp"
 #include "util/taiclock.hpp"
 
 namespace mxldl::channel
@@ -143,6 +144,8 @@ namespace mxldl::channel
         std::uint64_t _keyRetryAtNs = 0;
         util::HardwareClockCalibrator _hwCalibrator;
         std::atomic<bool> _useHardwareTimestamps{false};
+        // The steady frame index (§3.5, capture thread).
+        util::FrameIndexTracker _frameIndex;
 
         // GPU_FLOWS (§3.12): the video flow's GPU copy (owned by the video
         // writer; its status outlives it).
@@ -193,6 +196,10 @@ namespace mxldl::channel
         ops::Gauge* _signalLockGauge = nullptr;
         ops::Gauge* _headIndexGauge = nullptr;
         ops::Gauge* _flowWriterActive = nullptr;
+        ops::Counter* _slipsSkipped = nullptr;  // §3.5: an index skipped (the slot filled with the frame)
+        ops::Counter* _slipsRepeated = nullptr; // §3.5: an index repeated (the frame dropped)
+        ops::Gauge* _hwClockRateGauge = nullptr;
+        ops::Gauge* _hwClockCorrectionGauge = nullptr;
         ops::Counter* _keyMissingTotal = nullptr; // fill+key only
         ops::Gauge* _keyLockGauge = nullptr; // fill+key only
         ops::Histogram* _commitLatency = nullptr;

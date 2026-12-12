@@ -25,7 +25,7 @@ MXL v1.1 API rather than the spec's paraphrase of it).
 - **Output path**: MXL grain reader with preroll → `ScheduleVideoFrame`
   completion-driven playback, `audio/float32` → interleaved PCM pull.
 - **Timing**: TAI (`CLOCK_TAI`) grain indexing via the MXL time API;
-  optional hardware-reference-clock calibration with rolling recalibration.
+  optional hardware-reference-clock calibration that tracks the clock rate and slews its corrections (§3.5), with a steady frame index.
 - **Resilience**: per-channel fault isolation with exponential-backoff
   reconnect; signal-loss standby + stream reset; auto format detection with
   flow replacement (new UUID) on format change; card-profile ownership with
